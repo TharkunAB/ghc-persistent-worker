@@ -1,0 +1,38 @@
+module Main (main) where
+
+import CliWorker.Daemon (DaemonConfig (..), runDaemon)
+import System.Environment (getArgs)
+import System.Exit (exitFailure)
+import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
+import Text.Read (readMaybe)
+
+parseArgs :: [String] -> Either String DaemonConfig
+parseArgs =
+  go (DaemonConfig {dcSocketPath = "", dcTopDir = Nothing, dcIdleTimeout = 900})
+  where
+    go cfg = \case
+      []
+        | null cfg.dcSocketPath -> Left "missing required --socket <path>"
+        | otherwise -> Right cfg
+      "--socket" : p : rest ->
+        go cfg {dcSocketPath = p} rest
+      "--topdir" : d : rest ->
+        go cfg {dcTopDir = Just d} rest
+      "--idle-timeout" : s : rest ->
+        case readMaybe @Int s of
+          Just sec | sec > 0 -> go cfg {dcIdleTimeout = fromIntegral sec} rest
+          _ -> Left ("invalid --idle-timeout value: " ++ s)
+      flag : _ ->
+        Left ("unknown argument: " ++ flag)
+
+main :: IO ()
+main = do
+  hSetBuffering stdout LineBuffering
+  hSetBuffering stderr LineBuffering
+  args <- getArgs
+  case parseArgs args of
+    Left err -> do
+      hPutStrLn stderr ("ghc-worker-daemon: " ++ err)
+      exitFailure
+    Right cfg ->
+      runDaemon cfg

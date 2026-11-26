@@ -1,0 +1,86 @@
+cabal-version: 3.4
+name: ghc-cli-worker
+version: 0.1.0.0
+synopsis: Drop-in CLI shim and boot-library persistent worker daemon for GHC
+license: MIT
+license-file: LICENSE
+author: Matthias Pall Gissurarson
+maintainer: mpg@mpg.is
+category: Development
+build-type: Simple
+
+common warnings
+  ghc-options:
+    -Wall
+    -Widentities
+    -Wincomplete-uni-patterns
+    -Wmissing-deriving-strategies
+    -Wredundant-constraints
+
+  default-language: GHC2021
+  default-extensions:
+    BlockArguments
+    DerivingStrategies
+    LambdaCase
+    NamedFieldPuns
+    OverloadedRecordDot
+    RecordWildCards
+    StrictData
+
+library
+  import: warnings
+  hs-source-dirs: src
+  c-sources: cbits/unix_socket.c
+  cc-options:
+    -O2
+    -Wall
+    -Wextra
+
+  exposed-modules:
+    CliWorker.Compat
+    CliWorker.Compiler
+    CliWorker.Daemon
+    CliWorker.Socket
+
+  build-depends:
+    base >=4.20 && <5,
+    bytestring,
+    containers,
+    directory,
+    exceptions,
+    filepath,
+    ghc,
+    ghc-boot,
+    process,
+    stm,
+    time,
+    transformers,
+    unix,
+
+executable ghc-worker-daemon
+  import: warnings
+  main-is: Main.hs
+  hs-source-dirs: app/daemon
+  ghc-options:
+    -O2
+    -dynamic
+    -threaded
+    -rtsopts
+    "-with-rtsopts=-N -A64m -I2"
+
+  build-depends:
+    base >=4.20 && <5,
+    ghc-cli-worker,
+
+executable ghc-shim
+  default-language: GHC2021
+  main-is: ghc_shim.c
+  hs-source-dirs: cbits
+  cc-options:
+    -O2
+    -Wall
+    -Wextra
+
+  ghc-options: -no-hs-main
+  build-depends:
+    base >=4.20 && <5
