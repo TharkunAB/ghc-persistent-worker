@@ -115,7 +115,6 @@ import GHC.Utils.Logger (
   initLogger,
   logFlags,
   logHasDumpFlag,
-  makeThreadSafe,
   pushLogHook,
   putDumpFileMaybe,
   putLogMsg,
@@ -636,6 +635,21 @@ needsExclusiveGate =
       || a == "-fplugin"
       || a == "-plugin-package"
 
+{- Note [Per-Request Logger Without makeThreadSafe]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Do NOT wrap the per-request 'Logger' with 'GHC.Utils.Logger.makeThreadSafe'.
+In GHC, 'makeThreadSafe' creates a single non-reentrant 'MVar' and wraps both
+'log_hook' and 'dump_hook' with 'withMVar lock'. When a dump flag such as
+'-ddump-ds' or '-ddump-stg-final' runs without '-ddump-to-file', 'putDumpFile'
+enters 'dump_hook' (acquiring 'lock') and delegates to 'defaultDumpAction',
+which calls 'fallback = putLogMsg logger', entering 'log_hook' and trying to
+acquire the same 'lock' on the same thread — deadlocking immediately.
+
+Each 'compileSingleModule' call already allocates an isolated 'Logger' and
+isolated pipe 'Handle's ('outH' and 'errH', each protected by GHC's own 'Handle'
+lock), so 'makeThreadSafe' is both unnecessary and unsound for console dumps.
+-}
+
 -- | Execute one @ghc -c@ request against the persistent 'WorkerState'.
 compileSingleModule :: WorkerState -> CompileRequest -> IO CompileResponse
 compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
@@ -644,8 +658,8 @@ compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
   withCohortGate ws ctx wantExcl do
     (exitCode, respStdout, respStderr) <- withCaptureHandles \outH errH -> do
       rawLogger <- initLogger
-      let hookedLogger = pushLogHook (const (defaultLogActionWithHandles outH errH)) rawLogger
-      logger0 <- makeThreadSafe hookedLogger
+      -- See Note [Per-Request Logger Without makeThreadSafe].
+      let logger0 = pushLogHook (const (defaultLogActionWithHandles outH errH)) rawLogger
       tmpfs <- initTmpFs
       runCompile ws reqCwd reqEnv reqArgs outH errH logger0 tmpfs
     pure CompileResponse {respExitCode = exitCode, respStdout, respStderr}
