@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build ghc-shim (pure C) and ghc-worker-daemon (boot-packages-only Haskell)
-# against any target GHC installation without requiring Hackage packages.
+# Build ghc-shim and ghc-worker-daemon from pure Haskell + CApiFFI using only
+# GHC boot libraries against any Stage 0 or Stage 1 GHC binary.
 #
 # Usage:
 #   ./cli-worker/build.sh <real-ghc-path> <output-dir>
@@ -20,9 +20,43 @@ trap 'rm -rf "$BUILD_TMP"' EXIT
 LIBDIR=$("$REAL_GHC" --print-libdir)
 GHC_NUM_VER=$("$REAL_GHC" --numeric-version)
 
-echo "[build.sh] Building pure-C ghc-shim -> $OUT_DIR/ghc-shim"
-cc -O2 -Wall -Wextra -Werror "$SRC_DIR/cbits/ghc_shim.c" -o "$OUT_DIR/ghc-shim"
-cc -O2 -Wall -Wextra -Werror -fPIC -c "$SRC_DIR/cbits/unix_socket.c" -o "$BUILD_TMP/unix_socket.o"
+COMMON_GHC_FLAGS=(
+  -XGHC2021
+  -XBlockArguments
+  -XDerivingStrategies
+  -XLambdaCase
+  -XNamedFieldPuns
+  -XOverloadedRecordDot
+  -XRecordWildCards
+  -XStrictData
+  -Wall
+  -Widentities
+  -Wincomplete-uni-patterns
+  -Wmissing-deriving-strategies
+  -Wredundant-constraints
+  -Werror
+  -hide-all-packages
+)
+
+echo "[build.sh] Building ghc-shim with $REAL_GHC ($GHC_NUM_VER)"
+"$REAL_GHC" \
+  --make \
+  -O2 \
+  -rtsopts=ignoreAll \
+  "${COMMON_GHC_FLAGS[@]}" \
+  -package base \
+  -package bytestring \
+  -package containers \
+  -package directory \
+  -package filepath \
+  -package process \
+  -package unix \
+  -i"$SRC_DIR/src-ipc" \
+  -i"$SRC_DIR/app/shim" \
+  -odir "$BUILD_TMP/shim-obj" \
+  -hidir "$BUILD_TMP/shim-hi" \
+  "$SRC_DIR/app/shim/Main.hs" \
+  -o "$BUILD_TMP/ghc-shim"
 
 echo "[build.sh] Building ghc-worker-daemon with $REAL_GHC ($GHC_NUM_VER)"
 "$REAL_GHC" \
@@ -32,20 +66,7 @@ echo "[build.sh] Building ghc-worker-daemon with $REAL_GHC ($GHC_NUM_VER)"
   -threaded \
   -rtsopts \
   "-with-rtsopts=-N -A64m -I2" \
-  -XGHC2021 \
-  -XBlockArguments \
-  -XDerivingStrategies \
-  -XLambdaCase \
-  -XNamedFieldPuns \
-  -XOverloadedRecordDot \
-  -XRecordWildCards \
-  -XStrictData \
-  -Wall \
-  -Widentities \
-  -Wincomplete-uni-patterns \
-  -Wmissing-deriving-strategies \
-  -Wredundant-constraints \
-  -hide-all-packages \
+  "${COMMON_GHC_FLAGS[@]}" \
   -package base \
   -package bytestring \
   -package containers \
@@ -59,24 +80,43 @@ echo "[build.sh] Building ghc-worker-daemon with $REAL_GHC ($GHC_NUM_VER)"
   -package time \
   -package transformers \
   -package unix \
+  -i"$SRC_DIR/src-ipc" \
   -i"$SRC_DIR/src" \
   -i"$SRC_DIR/app/daemon" \
-  -odir "$BUILD_TMP/obj" \
-  -hidir "$BUILD_TMP/hi" \
-  "$BUILD_TMP/unix_socket.o" \
+  -odir "$BUILD_TMP/daemon-obj" \
+  -hidir "$BUILD_TMP/daemon-hi" \
   "$SRC_DIR/app/daemon/Main.hs" \
-  -o "$OUT_DIR/ghc-worker-daemon"
+  -o "$BUILD_TMP/ghc-worker-daemon"
 
-# Create drop-in `ghc` binary + companion config files so TEST_HC=$OUT_DIR/ghc
-# and Hadrian system-ghc=$OUT_DIR/ghc work even when callers scrub env vars.
-cp -f "$OUT_DIR/ghc-shim" "$OUT_DIR/ghc"
-printf '%s\n' "$REAL_GHC" > "$OUT_DIR/ghc.real-ghc"
-printf '%s\n' "$OUT_DIR/ghc-worker-daemon" > "$OUT_DIR/ghc.daemon"
-printf '%s\n' "$LIBDIR" > "$OUT_DIR/ghc.libdir"
+# Install binaries via atomic rename in $OUT_DIR so active processes never hit ETXTBSY.
+install_atomic() {
+  local src="$1"
+  local dst="$2"
+  local tmp="$dst.tmp.$$"
+  cp -f "$src" "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$dst"
+}
 
-printf '%s\n' "$REAL_GHC" > "$OUT_DIR/ghc-shim.real-ghc"
-printf '%s\n' "$OUT_DIR/ghc-worker-daemon" > "$OUT_DIR/ghc-shim.daemon"
-printf '%s\n' "$LIBDIR" > "$OUT_DIR/ghc-shim.libdir"
+write_cfg_atomic() {
+  local val="$1"
+  local dst="$2"
+  local tmp="$dst.tmp.$$"
+  printf '%s\n' "$val" > "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+install_atomic "$BUILD_TMP/ghc-shim" "$OUT_DIR/ghc-shim"
+install_atomic "$BUILD_TMP/ghc-shim" "$OUT_DIR/ghc"
+install_atomic "$BUILD_TMP/ghc-worker-daemon" "$OUT_DIR/ghc-worker-daemon"
+
+write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc.real-ghc"
+write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc.daemon"
+write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc.libdir"
+
+write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc-shim.real-ghc"
+write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc-shim.daemon"
+write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc-shim.libdir"
 
 # Symlink companion toolchain binaries (ghc-pkg, hsc2hs, hpc, hp2ps, haddock, runghc)
 # so TEST_HC=$OUT_DIR/ghc, Hadrian, and `cabal --with-compiler=$OUT_DIR/ghc`

@@ -1,0 +1,934 @@
+-- | Drop-in @ghc@ CLI front-end for @ghc-worker-daemon@.
+--
+-- @ghc-shim@ inspects command-line arguments (including @\@response@ files),
+-- intercepts single-source Haskell @-c@ compilations, and forwards all other
+-- invocations directly to @real_ghc@ via @execv@.
+module CliWorker.Shim (
+  ClassifiedArgs (..),
+  classifyGhcArgs,
+  runShim,
+) where
+
+import CliWorker.Socket (
+  CompileRequest (..),
+  CompileResponse (..),
+  SocketFd,
+  closeSocketFd,
+  connectUnixMaybe,
+  ignoreSigPipe,
+  recvResponse,
+  sendRequest,
+  withExclusiveFlock,
+ )
+import Control.Concurrent (threadDelay)
+import Control.Exception (
+  Exception (displayException),
+  SomeAsyncException (..),
+  SomeException,
+  bracket,
+  fromException,
+  onException,
+  throwIO,
+  try,
+ )
+import Control.Monad (when)
+import Data.Bits ((.|.))
+import Data.ByteString qualified as BS
+import Data.Char (isSpace)
+import Data.List (isPrefixOf, isSuffixOf, sort)
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Data.Word (Word64)
+import GHC.Fingerprint (
+  Fingerprint (..),
+  fingerprintFingerprints,
+  fingerprintString,
+ )
+import Numeric (showHex)
+import System.Directory (
+  canonicalizePath,
+  createDirectoryIfMissing,
+  doesFileExist,
+  getCurrentDirectory,
+ )
+import System.Environment (
+  getArgs,
+  getEnvironment,
+  getExecutablePath,
+  lookupEnv,
+ )
+import System.Exit (ExitCode (..), exitWith)
+import System.FilePath (takeDirectory, (</>))
+import System.IO (
+  IOMode (AppendMode, ReadMode),
+  hClose,
+  hFlush,
+  hPutStrLn,
+  openFile,
+  stderr,
+  stdout,
+ )
+import System.IO.Error (tryIOError)
+import System.Posix.Files (
+  fileSize,
+  getFileStatus,
+  modificationTimeHiRes,
+  setFileMode,
+ )
+import System.Posix.Process (executeFile)
+import System.Posix.User (getEffectiveUserID)
+import System.Process (
+  CreateProcess (..),
+  StdStream (UseHandle),
+  createProcess,
+  proc,
+  readProcess,
+ )
+
+{- Note [Why ghc-shim Uses -rtsopts=ignoreAll]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Build tools such as Hadrian pass RTS options to GHC on the command line (for example,
+'ghc -c Foo.hs +RTS -O64M -RTS'), and user shells or CI jobs often export 'GHCRTS'
+(for example, 'GHCRTS=-N2').
+
+GHC's RTS option modes behave differently on non-threaded executables:
+- '-rtsopts=none' exits with code 1 whenever '+RTS' appears on the command line and
+  emits a warning when 'GHCRTS' is set.
+- '-rtsopts=ignore' ignores '+RTS' on the command line, but still parses 'GHCRTS'
+  and aborts when 'GHCRTS' contains '-N'.
+- '-rtsopts=ignoreAll' instructs GHC's C RTS startup code to ignore both 'GHCRTS' and
+  '+RTS ... -RTS' completely.
+
+Linking 'ghc-shim' single-threaded with '-O2 -rtsopts=ignoreAll' keeps process startup
+near 1.5 ms while delivering every '+RTS ... -RTS' token verbatim to 'getArgs'.
+Non-intercepted invocations forward those exact tokens to 'real_ghc' via 'executeFile'.
+Intercepted '-c' invocations strip '+RTS ... -RTS' before sending flags to the already
+running daemon.
+-}
+
+{- Note [Deterministic Worker Socket Keys]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Separate GHC versions, rebuilt Stage 1 trees, compilation ways ('-dynamic', '-prof'),
+and package database stacks must never share a worker daemon. 'computeSocketKey' hashes
+a 128-bit MD5 'Fingerprint' over:
+1. Canonical path, high-resolution mtime, and file size of 'real_ghc'.
+2. Canonical path, high-resolution mtime, and file size of 'ghc-worker-daemon'.
+3. Effective GHC 'topdir' ('-B' flag, 'GHC_WORKER_LIBDIR', or '<shim>.libdir') and the
+   stat of '<topdir>/package.conf.d/package.cache'.
+4. Way bitmask ('-prof', '-dynamic', '-static', '-dynamic-too') and package DB flag
+   bitmask ('-clear-package-db', '-no-global-package-db', '-no-user-package-db').
+5. Sorted canonical '-package-db' / '-package-conf' directories and the stat of each
+   '<db>/package.cache'.
+
+Rebuilding Stage 1 'ghc' or registering a package changes the fingerprint immediately
+and routes subsequent compilations to a fresh daemon.
+-}
+
+maxResponseDepth :: Int
+maxResponseDepth = 16
+
+-- | Result of classifying expanded GHC command-line arguments.
+data ClassifiedArgs
+  = PassthroughToRealGhc
+  | InterceptSingleCompile
+      { caDaemonArgs :: ![String]
+      , caCliTopDir :: !(Maybe FilePath)
+      , caPkgDbs :: ![FilePath]
+      , caWayMask :: !Word64
+      , caPkgDbFlagsMask :: !Word64
+      }
+  deriving stock (Eq, Show)
+
+-- | Entry point for the @ghc-shim@ executable.
+runShim :: IO ()
+runShim = do
+  ignoreSigPipe
+  rawArgs <- getArgs
+  selfExe <- resolveSelfExe
+  realGhc <- resolveRealGhc selfExe
+  realGhcCanon <- canonicalizeOrKeep realGhc
+  selfCanon <- canonicalizeOrKeep selfExe
+  when (realGhcCanon == selfCanon) do
+    hPutStrLn stderr ("ghc-shim: real_ghc points to ghc-shim itself (" ++ selfCanon ++ ")")
+    exitWith (ExitFailure 2)
+
+  expanded <- expandArgs rawArgs 0
+  classified <- case expanded of
+    Nothing -> execRealGhc realGhc rawArgs
+    Just args -> pure (classifyGhcArgs args)
+
+  case classified of
+    PassthroughToRealGhc ->
+      execRealGhc realGhc rawArgs
+    InterceptSingleCompile {..} -> do
+      eCwd <- tryIOError getCurrentDirectory
+      cwd <- case eCwd of
+        Left _ -> execRealGhc realGhc rawArgs
+        Right d -> pure d
+
+      daemonBin <- resolveDaemonBin selfExe
+      daemonCanon <- canonicalizeOrKeep daemonBin
+      mbConfiguredTopDir <- resolveConfiguredTopDir selfExe caCliTopDir
+      sockDir <- resolveSocketDir
+      sockKey <-
+        computeSocketKey
+          realGhcCanon
+          daemonCanon
+          mbConfiguredTopDir
+          caWayMask
+          caPkgDbFlagsMask
+          caPkgDbs
+      let sockPath = sockDir </> (sockKey ++ ".sock")
+
+      idleTimeout <- lookupNonEmptyEnv "GHC_WORKER_IDLE_TIMEOUT" "900"
+      isStrict <- (== Just "1") <$> lookupEnv "GHC_WORKER_STRICT"
+
+      mbSock0 <- connectUnixMaybe sockPath
+      mbSock <- case mbSock0 of
+        Just s -> pure (Just s)
+        Nothing -> do
+          effectiveTopDir <- case mbConfiguredTopDir of
+            Just td -> pure (Just td)
+            Nothing -> queryLibDirFromGhc realGhc
+          connectOrSpawnDaemon sockDir sockPath daemonCanon effectiveTopDir idleTimeout
+
+      sock <- case mbSock of
+        Just s -> pure s
+        Nothing
+          | isStrict -> do
+              hPutStrLn stderr ("ghc-shim: failed to connect/spawn daemon at " ++ sockPath)
+              exitWith (ExitFailure 2)
+          | otherwise ->
+              execRealGhc realGhc rawArgs
+
+      fullEnv <- getEnvironment
+      let relevantEnv = filter (isRelevantEnvKey . fst) fullEnv
+          req =
+            CompileRequest
+              { reqCwd = cwd
+              , reqArgs = caDaemonArgs
+              , reqEnv = relevantEnv
+              }
+
+      eResp <-
+        ( try @SomeException do
+            sendRequest sock req
+            recvResponse sock
+        )
+          `finallyClose` sock
+
+      case eResp of
+        Left ex
+          | Just (SomeAsyncException _) <- fromException ex -> throwIO ex
+          | isStrict -> do
+              hPutStrLn stderr ("ghc-shim: daemon IPC error: " ++ displayException ex)
+              exitWith (ExitFailure 2)
+          | otherwise ->
+              execRealGhc realGhc rawArgs
+        Right CompileResponse {respExitCode, respStdout, respStderr} -> do
+          unlessBSNull respStdout \bs -> BS.hPut stdout bs >> hFlush stdout
+          unlessBSNull respStderr \bs -> BS.hPut stderr bs >> hFlush stderr
+          if respExitCode == 0
+            then exitWith ExitSuccess
+            else exitWith (ExitFailure (fromIntegral respExitCode))
+  where
+    unlessBSNull bs act
+      | BS.null bs = pure ()
+      | otherwise = act bs
+
+    finallyClose io sock = do
+      r <- io `onException` closeSocketFd sock
+      closeSocketFd sock
+      pure r
+
+resolveSelfExe :: IO FilePath
+resolveSelfExe = do
+  ePath <- tryIOError getExecutablePath
+  pure (either (const "ghc-shim") id ePath)
+
+readFirstLine :: FilePath -> IO (Maybe String)
+readFirstLine path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure Nothing
+    else do
+      eContent <- tryIOError (readFile path)
+      pure $ case eContent of
+        Left _ -> Nothing
+        Right content ->
+          case lines content of
+            [] -> Nothing
+            first : _ ->
+              let trimmed = reverse (dropWhile (`elem` ['\r', '\n']) (reverse first))
+               in if null trimmed then Nothing else Just trimmed
+
+lookupNonEmptyEnv :: String -> String -> IO String
+lookupNonEmptyEnv key fallback = do
+  mb <- lookupEnv key
+  pure $ case mb of
+    Just v | not (null v) -> v
+    _ -> fallback
+
+resolveRealGhc :: FilePath -> IO FilePath
+resolveRealGhc selfExe = do
+  mbEnv <- lookupEnv "GHC_WORKER_REAL_GHC"
+  case mbEnv of
+    Just p | not (null p) -> pure p
+    _ -> do
+      let cfgPath = selfExe ++ ".real-ghc"
+      mbCfg <- readFirstLine cfgPath
+      case mbCfg of
+        Just p -> pure p
+        Nothing -> do
+          hPutStrLn stderr ("ghc-shim: missing GHC_WORKER_REAL_GHC or " ++ cfgPath)
+          exitWith (ExitFailure 2)
+
+resolveDaemonBin :: FilePath -> IO FilePath
+resolveDaemonBin selfExe = do
+  mbEnv <- lookupEnv "GHC_WORKER_DAEMON"
+  case mbEnv of
+    Just p | not (null p) -> pure p
+    _ -> do
+      mbCfg <- readFirstLine (selfExe ++ ".daemon")
+      case mbCfg of
+        Just p -> pure p
+        Nothing -> pure (takeDirectory selfExe </> "ghc-worker-daemon")
+
+resolveConfiguredTopDir :: FilePath -> Maybe FilePath -> IO (Maybe FilePath)
+resolveConfiguredTopDir _ (Just cliTop) = pure (Just cliTop)
+resolveConfiguredTopDir selfExe Nothing = do
+  mbEnv <- lookupEnv "GHC_WORKER_LIBDIR"
+  case mbEnv of
+    Just p | not (null p) -> pure (Just p)
+    _ -> readFirstLine (selfExe ++ ".libdir")
+
+resolveSocketDir :: IO FilePath
+resolveSocketDir = do
+  mbEnv <- lookupEnv "GHC_WORKER_SOCKET_DIR"
+  case mbEnv of
+    Just d | not (null d) -> pure d
+    _ -> do
+      uid <- getEffectiveUserID
+      pure ("/tmp/ghc-cli-worker-" ++ show uid)
+
+canonicalizeOrKeep :: FilePath -> IO FilePath
+canonicalizeOrKeep path = do
+  eCanon <- tryIOError (canonicalizePath path)
+  pure (either (const path) id eCanon)
+
+execRealGhc :: FilePath -> [String] -> IO a
+execRealGhc realGhc rawArgs = do
+  eErr <- tryIOError (executeFile realGhc False rawArgs Nothing)
+  case eErr of
+    Left err -> do
+      hPutStrLn stderr ("ghc-shim: execv(" ++ realGhc ++ ") failed: " ++ displayException err)
+      exitWith (ExitFailure 127)
+    Right never -> pure never
+
+-- Expand '@response' arguments using GHC.ResponseFile quoting rules.
+expandArgs :: [String] -> Int -> IO (Maybe [String])
+expandArgs args0 depth
+  | not (any isResponseArg args0) = pure (Just args0)
+  | depth > maxResponseDepth = pure Nothing
+  | otherwise = go args0 []
+  where
+    isResponseArg ('@' : _ : _) = True
+    isResponseArg _ = False
+
+    go [] acc = pure (Just (reverse acc))
+    go (a : rest) acc =
+      case a of
+        '@' : path
+          | not (null path) ->
+              if depth >= maxResponseDepth
+                then pure Nothing
+                else do
+                  eContent <- tryIOError (readFile path)
+                  case eContent of
+                    Left _ -> pure Nothing
+                    Right content -> do
+                      let tokens = tokenizeResponseFile content
+                      mbNested <- expandArgs tokens (depth + 1)
+                      case mbNested of
+                        Nothing -> pure Nothing
+                        Just expanded -> go rest (reverse expanded ++ acc)
+        _ -> go rest (a : acc)
+
+tokenizeResponseFile :: String -> [String]
+tokenizeResponseFile = skipSpaces
+  where
+    skipSpaces s =
+      case dropWhile isSpace s of
+        [] -> []
+        s' -> readToken s' Nothing []
+
+    readToken [] _ cur = [reverse cur]
+    readToken (c : cs) (Just q) cur
+      | c == '\\'
+      , next : rest <- cs =
+          readToken rest (Just q) (next : cur)
+      | c == q =
+          readToken cs Nothing cur
+      | otherwise =
+          readToken cs (Just q) (c : cur)
+    readToken (c : cs) Nothing cur
+      | isSpace c =
+          reverse cur : skipSpaces cs
+      | c == '\'' || c == '"' =
+          readToken cs (Just c) cur
+      | c == '\\'
+      , next : rest <- cs =
+          readToken rest Nothing (next : cur)
+      | otherwise =
+          readToken cs Nothing (c : cur)
+
+-- | Classify expanded GHC arguments into either single-file @-c@ worker compilation
+-- or direct passthrough to @real_ghc@.
+classifyGhcArgs :: [String] -> ClassifiedArgs
+classifyGhcArgs =
+  step False False False Nothing 0 0 [] [] []
+  where
+    step ::
+      Bool ->
+      Bool ->
+      Bool ->
+      Maybe FilePath ->
+      Word64 ->
+      Word64 ->
+      [String] ->
+      [FilePath] ->
+      [FilePath] ->
+      [String] ->
+      ClassifiedArgs
+    step inRts noMoreRts hasC mbTop wayMask dbMask revDaemon revDbs inputs = \case
+      []
+        | hasC
+        , [singleInput] <- inputs
+        , isHaskellSource singleInput ->
+            InterceptSingleCompile
+              { caDaemonArgs = reverse revDaemon
+              , caCliTopDir = mbTop
+              , caPkgDbs = reverse revDbs
+              , caWayMask = wayMask
+              , caPkgDbFlagsMask = dbMask
+              }
+        | otherwise ->
+            PassthroughToRealGhc
+      arg : rest
+        | inRts ->
+            if arg == "-RTS"
+              then step False noMoreRts hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
+              else step True noMoreRts hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
+        | not noMoreRts && arg == "--RTS" ->
+            step False True hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
+        | not noMoreRts && arg == "+RTS" ->
+            step True False hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
+        | arg == "--" ->
+            let allInputs = reverse inputs ++ filter (not . null) rest
+             in if hasC && length allInputs == 1 && all isHaskellSource allInputs
+                  then
+                    InterceptSingleCompile
+                      { caDaemonArgs = reverse revDaemon ++ ("--" : rest)
+                      , caCliTopDir = mbTop
+                      , caPkgDbs = reverse revDbs
+                      , caWayMask = wayMask
+                      , caPkgDbFlagsMask = dbMask
+                      }
+                  else PassthroughToRealGhc
+        | "-B" `isPrefixOf` arg && length arg > 2 ->
+            step
+              False
+              noMoreRts
+              hasC
+              (Just (drop 2 arg))
+              wayMask
+              dbMask
+              revDaemon
+              revDbs
+              inputs
+              rest
+        | isForbiddenFlag arg ->
+            PassthroughToRealGhc
+        | arg == "-c" ->
+            step
+              False
+              noMoreRts
+              True
+              mbTop
+              wayMask
+              dbMask
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-prof" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              (wayMask .|. 1)
+              dbMask
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-dynamic" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              (wayMask .|. 2)
+              dbMask
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-static" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              (wayMask .|. 4)
+              dbMask
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-dynamic-too" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              (wayMask .|. 8)
+              dbMask
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-clear-package-db" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              wayMask
+              (dbMask .|. 1)
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-no-global-package-db" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              wayMask
+              (dbMask .|. 2)
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-no-user-package-db" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              wayMask
+              (dbMask .|. 4)
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | arg == "-package-db" || arg == "-package-conf"
+        , db : rest1 <- rest ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              wayMask
+              dbMask
+              (db : arg : revDaemon)
+              (db : revDbs)
+              inputs
+              rest1
+        | "-package-db=" `isPrefixOf` arg ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              wayMask
+              dbMask
+              (arg : revDaemon)
+              (drop 12 arg : revDbs)
+              inputs
+              rest
+        | "-package-conf=" `isPrefixOf` arg ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              wayMask
+              dbMask
+              (arg : revDaemon)
+              (drop 14 arg : revDbs)
+              inputs
+              rest
+        | Set.member arg sepFlags ->
+            case rest of
+              val : rest1 ->
+                step
+                  False
+                  noMoreRts
+                  hasC
+                  mbTop
+                  wayMask
+                  dbMask
+                  (val : arg : revDaemon)
+                  revDbs
+                  inputs
+                  rest1
+              [] ->
+                PassthroughToRealGhc
+        | "-" `isPrefixOf` arg && arg /= "-" ->
+            step
+              False
+              noMoreRts
+              hasC
+              mbTop
+              wayMask
+              dbMask
+              (arg : revDaemon)
+              revDbs
+              inputs
+              rest
+        | otherwise ->
+            case inputs of
+              [] ->
+                step
+                  False
+                  noMoreRts
+                  hasC
+                  mbTop
+                  wayMask
+                  dbMask
+                  (arg : revDaemon)
+                  revDbs
+                  [arg]
+                  rest
+              _ ->
+                PassthroughToRealGhc
+
+isHaskellSource :: FilePath -> Bool
+isHaskellSource path =
+  ".hs" `isSuffixOf` path
+    || ".lhs" `isSuffixOf` path
+    || ".hs-boot" `isSuffixOf` path
+    || ".lhs-boot" `isSuffixOf` path
+
+isForbiddenFlag :: String -> Bool
+isForbiddenFlag arg =
+  Set.member arg exactForbiddenFlags
+    || "--print-" `isPrefixOf` arg
+    || "--supported-" `isPrefixOf` arg
+    || "--show-" `isPrefixOf` arg
+    || "-dinitial-unique" `isPrefixOf` arg
+    || "-dunique-increment" `isPrefixOf` arg
+
+exactForbiddenFlags :: Set String
+exactForbiddenFlags =
+  Set.fromList
+    [ "--make"
+    , "--interactive"
+    , "--run"
+    , "-e"
+    , "-M"
+    , "-E"
+    , "-C"
+    , "-S"
+    , "-V"
+    , "-?"
+    , "--help"
+    , "--version"
+    , "--numeric-version"
+    , "--info"
+    , "--show-iface"
+    , "--show-byte-code"
+    , "--show-options"
+    , "--show-packages"
+    , "--abi-hash"
+    , "--frontend"
+    , "--backpack"
+    , "-fexternal-interpreter"
+    , "-unit"
+    , "-x"
+    ]
+
+sepFlags :: Set String
+sepFlags =
+  Set.fromList
+    [ "-o"
+    , "-dyno"
+    , "-ohi"
+    , "-dynohi"
+    , "-odir"
+    , "-hidir"
+    , "-hiedir"
+    , "-gbcdir"
+    , "-stubdir"
+    , "-dumpdir"
+    , "-tmpdir"
+    , "-outputdir"
+    , "-hpcdir"
+    , "-osuf"
+    , "-dynosuf"
+    , "-hcsuf"
+    , "-hisuf"
+    , "-dynhisuf"
+    , "-hiesuf"
+    , "-gbcsuf"
+    , "-ddump-file-prefix"
+    , "-package"
+    , "-package-id"
+    , "-package-db"
+    , "-package-conf"
+    , "-package-env"
+    , "-package-name"
+    , "-this-unit-id"
+    , "-this-package-name"
+    , "-unit-id"
+    , "-base-unit-id"
+    , "-this-component-id"
+    , "-instantiated-with"
+    , "-hide-package"
+    , "-ignore-package"
+    , "-trust"
+    , "-distrust"
+    , "-syslib"
+    , "-plugin-package"
+    , "-plugin-package-id"
+    , "-hidden-module"
+    , "-reexported-module"
+    , "-working-dir"
+    , "-main-is"
+    , "-fplugin"
+    , "-fplugin-opt"
+    , "-fplugin-library"
+    , "-ffrontend-opt"
+    , "-drule-check"
+    , "-dunfolding-report-prefix"
+    , "-pgmL"
+    , "-pgmP"
+    , "-pgmJSP"
+    , "-pgmCmmP"
+    , "-pgmF"
+    , "-pgmc"
+    , "-pgmcxx"
+    , "-pgms"
+    , "-pgma"
+    , "-pgml"
+    , "-pgmlm"
+    , "-pgmdll"
+    , "-pgmi"
+    , "-pgmwindres"
+    , "-pgmlibtool"
+    , "-pgmar"
+    , "-pgmotool"
+    , "-pgminstall_name_tool"
+    , "-pgmranlib"
+    , "-pgmlo"
+    , "-pgmlc"
+    , "-pgmlas"
+    , "-optL"
+    , "-optP"
+    , "-optJSP"
+    , "-optCmmP"
+    , "-optF"
+    , "-optc"
+    , "-optcxx"
+    , "-opta"
+    , "-optl"
+    , "-optlm"
+    , "-opti"
+    , "-optwindres"
+    , "-optlo"
+    , "-optlc"
+    , "-optlas"
+    , "-dep-suffix"
+    , "-dep-makefile"
+    , "-exclude-module"
+    , "-dynload"
+    , "-dylib-install-name"
+    , "-framework"
+    , "-framework-path"
+    , "-l"
+    , "-H"
+    , "-jsem"
+    , "-with-rtsopts"
+    , "-ghcversion-file"
+    , "-haddock-opts"
+    , "-ghci-script"
+    , "-interactive-print"
+    , "-fghci-browser-host"
+    , "-fghci-browser-assets-dir"
+    , "-fghci-browser-puppeteer-launch-opts"
+    , "-fghci-browser-playwright-browser-type"
+    , "-fghci-browser-playwright-launch-opts"
+    , "-fprof-caller-cc-filters"
+    ]
+
+isRelevantEnvKey :: String -> Bool
+isRelevantEnvKey key =
+  Set.member key exactEnvKeys
+    || "LC_" `isPrefixOf` key
+    || "GHC_" `isPrefixOf` key
+
+exactEnvKeys :: Set String
+exactEnvKeys =
+  Set.fromList
+    [ "PATH"
+    , "TMPDIR"
+    , "TEMP"
+    , "TMP"
+    , "HOME"
+    , "LANG"
+    , "TERM"
+    , "TZ"
+    , "C_INCLUDE_PATH"
+    , "CPLUS_INCLUDE_PATH"
+    , "LIBRARY_PATH"
+    , "LD_LIBRARY_PATH"
+    , "CPATH"
+    , "CC"
+    , "CXX"
+    , "NO_COLOR"
+    ]
+
+statFingerprint :: FilePath -> IO Fingerprint
+statFingerprint path = do
+  eSt <- tryIOError (getFileStatus path)
+  pure $ case eSt of
+    Left _ -> fingerprintString "missing"
+    Right st ->
+      fingerprintString
+        ("present:" ++ show (modificationTimeHiRes st) ++ ":" ++ show (fileSize st))
+
+-- Compute a 32-hex-character socket key. See Note [Deterministic Worker Socket Keys].
+computeSocketKey ::
+  FilePath ->
+  FilePath ->
+  Maybe FilePath ->
+  Word64 ->
+  Word64 ->
+  [FilePath] ->
+  IO String
+computeSocketKey realGhcCanon daemonCanon mbTopDir wayMask dbFlagsMask pkgDbs = do
+  ghcStatFp <- statFingerprint realGhcCanon
+  daemonStatFp <- statFingerprint daemonCanon
+  topDirFps <- case mbTopDir of
+    Nothing -> pure [fingerprintString "no-topdir"]
+    Just td -> do
+      cacheFp <- statFingerprint (td </> "package.conf.d" </> "package.cache")
+      pure [fingerprintString ("topdir:" ++ td), cacheFp]
+  resolvedDbs <- mapM canonicalizeOrKeep pkgDbs
+  let sortedDbs = sort resolvedDbs
+  dbFps <-
+    concat
+      <$> mapM
+        ( \db -> do
+            cacheFp <- statFingerprint (db </> "package.cache")
+            pure [fingerprintString ("db:" ++ db), cacheFp]
+        )
+        sortedDbs
+  let parts =
+        [ fingerprintString "ghc-cli-worker-v2"
+        , fingerprintString realGhcCanon
+        , ghcStatFp
+        , fingerprintString daemonCanon
+        , daemonStatFp
+        , fingerprintString ("ways:" ++ show wayMask)
+        , fingerprintString ("dbflags:" ++ show dbFlagsMask)
+        ]
+          ++ topDirFps
+          ++ dbFps
+      Fingerprint w1 w2 = fingerprintFingerprints parts
+  pure (padHex16 w1 ++ padHex16 w2)
+  where
+    padHex16 :: Word64 -> String
+    padHex16 w =
+      let s = showHex w ""
+       in replicate (16 - length s) '0' ++ s
+
+queryLibDirFromGhc :: FilePath -> IO (Maybe FilePath)
+queryLibDirFromGhc realGhc = do
+  eOut <- tryIOError (readProcess realGhc ["--print-libdir"] "")
+  pure $ case eOut of
+    Left _ -> Nothing
+    Right out ->
+      let trimmed = reverse (dropWhile (`elem` ['\r', '\n']) (reverse out))
+       in if null trimmed then Nothing else Just trimmed
+
+connectOrSpawnDaemon ::
+  FilePath ->
+  FilePath ->
+  FilePath ->
+  Maybe FilePath ->
+  String ->
+  IO (Maybe SocketFd)
+connectOrSpawnDaemon sockDir sockPath daemonBin mbTopDir idleTimeout = do
+  _ <- tryIOError do
+    createDirectoryIfMissing True sockDir
+    setFileMode sockDir 0o700
+  let lockPath = sockPath ++ ".lock"
+  eRes <- try @SomeException $
+    withExclusiveFlock lockPath do
+      mbExisting <- connectUnixMaybe sockPath
+      case mbExisting of
+        Just sock -> pure (Just sock)
+        Nothing -> do
+          spawnDetachedDaemon (sockPath ++ ".log")
+          pollUntilListening (5000 :: Int)
+  pure $ case eRes of
+    Right mb -> mb
+    Left _ -> Nothing
+  where
+    daemonArgs =
+      ["--socket", sockPath]
+        ++ maybe [] (\td -> ["--topdir", td]) mbTopDir
+        ++ ["--idle-timeout", idleTimeout]
+
+    spawnDetachedDaemon logPath = do
+      parentEnv <- getEnvironment
+      let cleanEnv = filter ((/= "GHCRTS") . fst) parentEnv
+      bracket (openFile "/dev/null" ReadMode) (tryIOError . hClose) \devNullH ->
+        bracket (openFile logPath AppendMode) (tryIOError . hClose) \logH -> do
+          _ <- tryIOError (setFileMode logPath 0o600)
+          let cp =
+                (proc daemonBin daemonArgs)
+                  { cwd = Just "/"
+                  , env = Just cleanEnv
+                  , std_in = UseHandle devNullH
+                  , std_out = UseHandle logH
+                  , std_err = UseHandle logH
+                  , close_fds = True
+                  , new_session = True
+                  }
+          _ <- createProcess cp
+          pure ()
+
+    pollUntilListening 0 = pure Nothing
+    pollUntilListening remaining = do
+      mbSock <- connectUnixMaybe sockPath
+      case mbSock of
+        Just sock -> pure (Just sock)
+        Nothing -> do
+          threadDelay 2_000
+          pollUntilListening (remaining - 1)

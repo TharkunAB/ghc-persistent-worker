@@ -28,20 +28,29 @@ common warnings
     RecordWildCards
     StrictData
 
+library ipc
+  import: warnings
+  hs-source-dirs: src-ipc
+  exposed-modules:
+    CliWorker.Shim
+    CliWorker.Socket
+
+  build-depends:
+    base >=4.20 && <5,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    process,
+    unix,
+
 library
   import: warnings
   hs-source-dirs: src
-  c-sources: cbits/unix_socket.c
-  cc-options:
-    -O2
-    -Wall
-    -Wextra
-
   exposed-modules:
     CliWorker.Compat
     CliWorker.Compiler
     CliWorker.Daemon
-    CliWorker.Socket
 
   build-depends:
     base >=4.20 && <5,
@@ -52,6 +61,7 @@ library
     filepath,
     ghc,
     ghc-boot,
+    ghc-cli-worker:ipc,
     process,
     stm,
     time,
@@ -72,16 +82,16 @@ executable ghc-worker-daemon
   build-depends:
     base >=4.20 && <5,
     ghc-cli-worker,
+    ghc-cli-worker:ipc,
 
 executable ghc-shim
-  default-language: GHC2021
-  main-is: ghc_shim.c
-  hs-source-dirs: cbits
-  cc-options:
+  import: warnings
+  main-is: Main.hs
+  hs-source-dirs: app/shim
+  ghc-options:
     -O2
-    -Wall
-    -Wextra
+    -rtsopts=ignoreAll
 
-  ghc-options: -no-hs-main
   build-depends:
-    base >=4.20 && <5
+    base >=4.20 && <5,
+    ghc-cli-worker:ipc,

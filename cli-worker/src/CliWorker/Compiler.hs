@@ -378,11 +378,16 @@ mkUnitCacheKey cwd envPairs dflags =
     }
   where
     ghcEnvVar = lookup "GHC_ENVIRONMENT" envPairs
-    -- Include cwd when GHC may search for a local .ghc.environment file or relative DB.
+    noPkgEnv = packageEnv dflags == Just "-" || ghcEnvVar == Just "-"
+    hasPathDb = any isExplicitPkgDbPath (packageDBFlags dflags)
+    -- Include cwd when GHC may search for a local .ghc.environment file or custom DB path.
     envScope
-      | packageEnv dflags == Just "-" && ghcEnvVar == Just "-" && null (packageDBFlags dflags) =
-          Nothing
+      | noPkgEnv && not hasPathDb = Nothing
       | otherwise = Just (cwd ++ "|" ++ show ghcEnvVar)
+
+    isExplicitPkgDbPath = \case
+      PackageDB (PkgDbPath _) -> True
+      _ -> False
 
     rendered =
       showSDocUnsafe $

@@ -1,7 +1,8 @@
 # ghc-cli-worker
 
 `ghc-cli-worker` provides a drop-in `ghc` command-line shim (`ghc-shim`) and a persistent
-Unix-socket compiler daemon (`ghc-worker-daemon`).
+Unix-socket compiler daemon (`ghc-worker-daemon`), implemented in Haskell with `CApiFFI` and
+`unix` (zero C source files).
 
 The package depends only on GHC boot libraries (`base`, `bytestring`, `containers`, `directory`,
 `exceptions`, `filepath`, `ghc`, `ghc-boot`, `process`, `stm`, `time`, `transformers`, `unix`).
@@ -9,14 +10,17 @@ You can build it directly against an unreleased Stage 1 GHC tree without Hackage
 
 ## Components
 
-- `ghc-shim`: Pure C11 executable (`cbits/ghc_shim.c`). It inspects command-line arguments
-  (including `@response` files) and intercepts only single-file Haskell `-c` compilations
+- `ghc-shim`: Single-threaded Haskell executable (`CliWorker.Shim`), linked without `package ghc`
+  and compiled with `-O2 -rtsopts=ignoreAll` so `+RTS ... -RTS` and `GHCRTS` pass through
+  untouched. It expands `@response` files and intercepts single-file Haskell `-c` compilations
   (`.hs`, `.lhs`, `.hs-boot`, `.lhs-boot`). All other invocations (`--make`, `--interactive`,
-  `-M`, `--info`, `--print-*`, C/Cmm/Asm inputs, and linking) call `execv` on the real `ghc`
-  binary immediately.
+  `-M`, `--info`, `--print-*`, C/Cmm/Asm inputs, and linking) call `executeFile` (`execv`) on the
+  real `ghc` binary immediately.
 - `ghc-worker-daemon`: Persistent GHC API server (`CliWorker.*`). It keeps external package
   interfaces warm in `ExternalPackageState` (`EPS`) across requests while giving each request
-  an isolated `HomePackageTable`, `FinderCache`, `TmpFs`, and `memfd`-backed diagnostic logger.
+  an isolated `HomePackageTable`, `FinderCache`, `TmpFs`, and pipe-backed diagnostic logger.
+- `CliWorker.Socket`: Portable Linux and macOS `AF_UNIX` stream socket framing, `flock`
+  coordination, and concurrent pipe output capture via `CApiFFI` and `System.Posix`.
 
 ## Build
 

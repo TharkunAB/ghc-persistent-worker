@@ -1,6 +1,7 @@
 module Main (main) where
 
 import CliWorker.Daemon (DaemonConfig (..), runDaemon)
+import CliWorker.Socket (ignoreSigPipe)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
@@ -27,6 +28,7 @@ parseArgs =
 
 main :: IO ()
 main = do
+  ignoreSigPipe
   hSetBuffering stdout LineBuffering
   hSetBuffering stderr LineBuffering
   args <- getArgs
