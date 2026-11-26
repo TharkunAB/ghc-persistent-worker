@@ -6,6 +6,7 @@ license: MIT
 license-file: LICENSE
 author: Matthias Pall Gissurarson
 maintainer: mpg@mpg.is
+copyright: 2026 Tharkun AB and Matthias Pall Gissurarson
 category: Development
 build-type: Simple
 
