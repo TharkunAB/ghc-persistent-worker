@@ -10,6 +10,11 @@
   produced different object bytes, with matching interfaces. The
   driver control used one stock compile and two worker compiles.
 
+  The 45-command unchanged compiler-library cohort took a median
+  2.311 s versus 2.735 s with ordinary GHC across four balanced
+  three-client pairs. Diagnostics and all 180 artifact hashes matched.
+  A separate trace counted one CPP per request and zero stock calls.
+
 - Restore the shared Stage0 selector against an installed GHC
   10.1.20261127 pair (Stage0 executable SHA-256 prefix `cafe7121a8e6`).
   Worker `df96e32` reduced the 943-module import-edit scan from the
