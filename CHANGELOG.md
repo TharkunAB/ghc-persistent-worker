@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Qualify a private check-only CPP handoff to fresh GHC. The original and
+  edited `GHC.Utils.Misc` states and their unchanged repeats matched
+  ordinary GHC diagnostics and all 24 artifact comparisons. CPP ran
+  once per request. Fresh GHC resumed the three required compiles.
+  A separate fixture verified header shadowing that changed an import,
+  a mapped type error, and direct stock fallback for custom CPP.
+  A CPP warning or error still ran CPP twice. This was a correctness
+  replay with a private worker and fresh CLI. No release was cut.
+
 - Verify full-codegen CPP replays on the Stage0 toolchain. A real
   `GHC.Utils.Misc` edit and revert and two compile orders for three
   other compiler modules produced matching static and dynamic artifacts
