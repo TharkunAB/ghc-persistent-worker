@@ -11,6 +11,7 @@ import GHC.Utils.Logger (Logger)
 
 #if __GLASGOW_HASKELL__ == 1001
 import CliWorker.DependencyInputs (DependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, refreshDependencyInputs)
+import CliWorker.MappedAbi (mappedAbiFingerprint)
 import Control.Exception (bracket, finally)
 import Control.Monad (guard, unless, when)
 import Control.Monad.IO.Class (liftIO)
@@ -57,20 +58,20 @@ import GHC.Unit.Module.Graph (
  )
 import GHC.Unit.Module.ModSummary (msHiFilePath, msHsFilePath, msObjFilePath)
 import GHC.Utils.Error (DiagOpts (..))
-import GHC.Utils.Fingerprint (Fingerprint, fingerprint0, fingerprintByteString, fingerprintString, getFileHash)
+import GHC.Utils.Fingerprint (Fingerprint, fingerprint0, fingerprintByteString, fingerprintString)
 import GHC.Utils.Logger (initLogger, logFlags, pushLogHook, putLogMsg, setLogFlags)
 import GHC.Utils.Misc (Direction (Forwards), escapeSpaces, reslash)
 import GHC.Utils.Outputable (text)
 import GHC.Utils.TmpFs (TempDir (..), cleanTempDirs, cleanTempFiles, initTmpFs, withSystemTempDirectory)
 import System.Directory (copyFile, doesFileExist, getCurrentDirectory, removeFile, renameFile)
-import System.Environment (getExecutablePath, lookupEnv)
+import System.Environment (lookupEnv)
 import System.IO (IOMode (ReadMode), hClose, openBinaryTempFile, openBinaryTempFileWithDefaultPermissions, withBinaryFile)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (getSymbolicLinkStatus, isRegularFile)
 import System.FilePath (isAbsolute, makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
 
 -- | Prepared scans in order of use. See Note [Retaining a large dependency graph].
-data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef [Prepared]) (IORef (Maybe Fingerprint))
+data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef [Prepared]) (IORef (Maybe (Maybe Fingerprint)))
 
 data Prepared = Prepared
   { preparedArgs :: [String]
@@ -98,7 +99,7 @@ newDependencyScanner libdir = DependencyScanner libdir <$> newIORef [] <*> newIO
 
 -- | Scan one expanded @-M@ argument vector. A miss delegates to a regular GHC process.
 scanDependencies :: DependencyScanner -> Logger -> [String] -> IO (Maybe String)
-scanDependencies (DependencyScanner libdir state executableHash) logger args@("-M" : options) = runMaybeT do
+scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : options) = runMaybeT do
   guard (not (any ("-ddump" `isPrefixOf`) options))
   guard ("-fdiagnostics-as-json" `notElem` options)
   previous <- liftIO (readIORef state)
@@ -226,7 +227,7 @@ scanDependencies (DependencyScanner libdir state executableHash) logger args@("-
       markerPaths <- liftIO (collectMarkerPaths settings dirty) >>= require "bypass: line markers unavailable"
       newMarkers <- liftIO (markerExistence (Set.unions (Map.elems markerPaths)))
       cache <- liftIO $ if depIncludeCppDeps settings && not (null dirty)
-        then openCppCache executableHash root libdir args
+        then openCppCache abiHash root libdir args
         else pure Nothing
       let keys = case cache of
             Just (_, salt, _) -> Map.fromList
@@ -434,28 +435,32 @@ ParserOpts supplies the effective extension and built-in warning flags.
 The stock parser has no category-based warning of its own. The same argv
 and raw source supply the category flags. Plugins can change parser
 diagnostics and are excluded.
-Use a private cache directory with an immutable worker and matching GHC libraries.
+Use a private cache directory. Persistent reuse requires a fingerprint of the
+worker and its mapped libraries.
 -}
 
 -- | Load certificates for this worker, working directory and argument vector.
 openCppCache ::
-  IORef (Maybe Fingerprint) -> FilePath -> Maybe FilePath -> [String] ->
+  IORef (Maybe (Maybe Fingerprint)) -> FilePath -> Maybe FilePath -> [String] ->
   IO (Maybe (FilePath, Fingerprint, Set.Set BS.ByteString))
-openCppCache executableHash root libdir args = do
+openCppCache abiHash root libdir args = do
   configured <- lookupEnv "GHC_WORKER_CPP_CACHE"
   case configured of
     Just directory | isAbsolute directory -> do
       let path = directory </> "empty-cpp-v2.cache"
       result <- tryIOError do
-        previous <- readIORef executableHash
+        previous <- readIORef abiHash
         identity <- case previous of
           Just known -> pure known
           Nothing -> do
-            digest <- getExecutablePath >>= getFileHash
-            writeIORef executableHash (Just digest)
+            digest <- mappedAbiFingerprint
+            writeIORef abiHash (Just digest)
             pure digest
-        entries <- readCppCache path
-        pure $ (path, fingerprintString (show (identity, root, libdir, args)),) <$> entries
+        case identity of
+          Nothing -> pure Nothing
+          Just known -> do
+            entries <- readCppCache path
+            pure $ (path, fingerprintString (show (known, root, libdir, args)),) <$> entries
       pure (either (const Nothing) id result)
     _ -> pure Nothing
 

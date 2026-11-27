@@ -51,7 +51,9 @@ skip a full parse for an unchanged module previously parsed without
 diagnostics or CPP prerequisites. It still discovers the graph and
 resolves imports through GHC on a fresh scan. A trace such as
 `full 10 cpp-cache 4/6` reports four hits among six eligible modules.
-The worker ignores a damaged cache file and leaves it in place.
+The disk cache requires Linux and a verified fingerprint of the worker and
+its mapped libraries. The worker skips the disk cache if a mapping cannot
+be verified. It ignores a damaged cache file and leaves it in place.
 
 ## Build
 

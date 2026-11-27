@@ -56,6 +56,7 @@ library
     CliWorker.DependencyInputs
     CliWorker.DependencyPackages
     CliWorker.DependencyScan
+    CliWorker.MappedAbi
 
   build-depends:
     base >=4.20 && <5,
