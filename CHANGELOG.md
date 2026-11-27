@@ -2,6 +2,13 @@
 
 ## 2026-11-27
 
+- Activate `8ad5a4d` for the local GHC 10 Stage0 and Stage1 development
+  workers. On a 956-module dependency scan, a warm one-import edit took
+  0.582 s versus 10.438 s stock at Stage0 and 0.619 s versus 23.379 s
+  stock at Stage1. A fresh daemon with a populated disk cache took
+  6.586 s versus 11.845 s stock at Stage0 and 10.929 s versus 23.586 s
+  stock at Stage1. Both versioned releases include their qualification data.
+
 - Clear request environment values that are absent in the next single-file
   compile. Template Haskell now distinguishes unset, empty and present
   values across a daemon lifetime. Compilation daemons use a fingerprint
