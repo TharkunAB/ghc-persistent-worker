@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Activate `1784b7a` for Stage0 and Stage1. The 956-module import edit
+  took 0.556 s with the Stage0 worker and 10.184 s with ordinary GHC.
+  At Stage1 the medians were 0.613 s and 23.123 s. The previous workers
+  took 0.535 s and 0.619 s on the same workload, with four paired
+  samples per stage. Both stages now report the correct dependency path
+  after an interface moves between registered directories. Stage0 also
+  retains its graph after a byte-identical recache. Stage1 starts a
+  fresh daemon in that case.
+
 - Reuse a prepared dependency graph after `ghc-pkg recache` replaces the
   global package cache with identical bytes. The worker compares complete
   files up to 1 MiB and checks physical file stamps throughout each scan.
