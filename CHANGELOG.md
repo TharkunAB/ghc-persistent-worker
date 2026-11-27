@@ -2,6 +2,23 @@
 
 ## 2026-11-27
 
+- Activate `aa03a00` for the refreshed GHC 10 Stage0 and Stage1 workers.
+  The previous releases had different compiler hashes, so Hadrian used
+  ordinary GHC. On the 956-module dependency scan, ordinary GHC took a
+  median 11.670 s at Stage0 and 28.719 s at Stage1 across the two source
+  versions. After one import edit, the warm workers took 0.619 s and
+  0.720 s, respectively (four runs per stage). Each release includes the
+  timings and ten checks against ordinary GHC. These measurements cover
+  dependency generation only.
+
+- Check each module's cached dependency row once per scan. Rendering and
+  Makefile assembly reuse that decision. In eight paired runs on the
+  956-module GHC graph, median warm scan time fell from 517 to 488 ms
+  with no edits and from 518 to 484 ms after an import edit. Each case
+  improved in six of eight pairs. Ordinary GHC took 9.99 and 9.64 s
+  on the two source versions. The Makefile, backup and diagnostics
+  matched ordinary GHC in every pair.
+
 - Keep the decoded-interface cache opt-in. On the linked GHC rebuild one
   edit fell from 29.45 s to 25.63 s and the reverse edit rose from 24.74 s
   to 26.89 s. The cache added 199 MiB of proportional memory across three
