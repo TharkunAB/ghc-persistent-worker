@@ -6,6 +6,7 @@ module CliWorker.Compiler (
   WorkerState,
   newWorkerState,
   compileSingleModule,
+  checkFlags,
 ) where
 
 import CliWorker.Compat (

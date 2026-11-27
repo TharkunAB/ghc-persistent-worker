@@ -230,6 +230,34 @@ SH
       [[ $(cat "$check_log") == stock ]]
       touch compile-check-verified
     fi
+    local capability_version
+    local -a capability=("$release/ghc-worker-daemon" +RTS -N1 -RTS)
+    capability_version=$("${capability[@]}" --iface-capability-version)
+    if grep -Fxq 'iface_capability=yes' "$release/worker-build-metadata"; then
+      [[ $capability_version == 2 ]]
+      printf 'module CapabilityProvider where\nvalue :: Int\nvalue = 5\n' > CapabilityProvider.hs
+      printf 'module CapabilityConsumer where\nimport CapabilityProvider\nanswer :: Int\nanswer = value\n' > CapabilityConsumer.hs
+      local -a capability_flags=(-O1 -dynamic-too -no-user-package-db -package-env -)
+      "$real_ghc" "${capability_flags[@]}" -c CapabilityProvider.hs >&2
+      "$real_ghc" "${capability_flags[@]}" -c CapabilityConsumer.hs >&2
+      local topdir
+      topdir=$(cat "$release/ghc.libdir")
+      "${capability[@]}" fingerprint --evidence "$topdir" CapabilityProvider.hi CapabilityProvider.dyn_hi > capability-provider
+      grep -Eq '^normalized-iface-v1 [0-9a-f]{32} [0-9a-f]{32}$' capability-provider
+      grep -Eq '^provider[[:space:]]+main[[:space:]]+main[[:space:]]+CapabilityProvider[[:space:]]' capability-provider
+      local -a certify=("${capability[@]}" certify --evidence "$topdir" CapabilityConsumer.hs CapabilityConsumer.hi CapabilityConsumer.dyn_hi -- "${capability_flags[@]}" -c CapabilityConsumer.hs)
+      "${certify[@]}" > capability-consumer
+      grep -Fxq 'iface-evidence-v2' capability-consumer
+      grep -Eq '^static[[:space:]]+home[[:space:]]+main[[:space:]]+CapabilityProvider[[:space:]]' capability-consumer
+      grep -Eq '^dynamic[[:space:]]+home[[:space:]]+main[[:space:]]+CapabilityProvider[[:space:]]' capability-consumer
+      [[ $("${certify[@]}" -this-unit-id mismatched-unit 2>capability-unit.err) == ineligible ]]
+      printf '{-# LANGUAGE TemplateHaskellQuotes #-}\nmodule CapabilityConsumer where\n' > CapabilityConsumer.hs
+      [[ $("${certify[@]}" 2>capability-opaque.err) == ineligible ]]
+    else
+      [[ $capability_version == 0 ]]
+      [[ $("${capability[@]}" fingerprint --evidence /missing Missing.hi Missing.dyn_hi) == ineligible ]]
+    fi
+
     cp initial-dependencies "$release/smoke-dependencies"
   )
   if [[ $(compiler_digest) != "$compiler_sha256" ]]; then

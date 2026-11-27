@@ -2,6 +2,13 @@
 
 ## 2026-11-27
 
+- Add optional interface fingerprint and certificate commands to
+  `ghc-worker-daemon`. The commands require a GHC API that provides
+  `fingerprintNormalizedIface` and `computeIfaceHash`. The build probes
+  for both functions.
+  Without it, the daemon reports capability version 0 and returns
+  `ineligible` for either command.
+
 - Reuse the Stage0 check-only daemon when Hadrian recaches a global
   package database that the compile command disables. In two replays of
   302 GHC commands, the old worker started an extra daemon after each

@@ -20,6 +20,11 @@ flag mkdepend-output
   default: False
   manual: True
 
+flag iface-capability
+  description: Build with fingerprintNormalizedIface and computeIfaceHash from the GHC fork.
+  default: False
+  manual: True
+
 common warnings
   ghc-options:
     -Wall
@@ -61,6 +66,7 @@ library
     CliWorker.Compat
     CliWorker.Compiler
     CliWorker.Daemon
+    CliWorker.IfaceCapability
 
   other-modules:
     CliWorker.DependencyInputs
@@ -70,6 +76,9 @@ library
 
   if flag(mkdepend-output)
     cpp-options: -DGHC_WORKER_MKDEPEND_OUTPUT
+
+  if flag(iface-capability)
+    cpp-options: -DGHC_WORKER_IFACE_CAPABILITY
 
   if flag(iface-cache-hook)
     cpp-options: -DGHC_WORKER_IFACE_CACHE

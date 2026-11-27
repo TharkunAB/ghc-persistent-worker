@@ -194,3 +194,39 @@ scans and does not measure native compilation or memory.
 - `GHC_WORKER_TRACE_DEPS`: Set to `1` to report the dependency scan decision.
   Trace lines start with `ghc-worker-deps:` and report `full`, `partial`, `hit`,
   or `bypass`.
+
+## Interface fingerprints and certificates
+
+Use `ghc-worker-daemon --iface-capability-version` to check support.
+Version `2` supports the commands below. Version `0` returns
+`ineligible` for both commands.
+
+```text
+ghc-worker-daemon fingerprint --evidence LIBDIR STATIC.hi DYNAMIC.dyn_hi
+ghc-worker-daemon certify --evidence LIBDIR SOURCE STATIC.hi DYNAMIC.dyn_hi -- GHC_ARGUMENTS
+```
+
+`fingerprint` prints `normalized-iface-v1 STATIC_HEX DYNAMIC_HEX`
+followed by a tab-separated provider record:
+
+```text
+provider    HOME_UNIT_ID    FULL_UNIT_ID    MODULE    STATIC_ABI    DYNAMIC_ABI
+```
+
+Run `certify` after successful compilation in the compiler's working
+directory. Pass the exact compiler arguments without the executable,
+including `-package-env -` and `-no-user-package-db`. Supply the actual
+interface outputs and bind any cached evidence to these outputs, the
+compiler, and the build inputs.
+
+A successful response starts with `iface-evidence-v2`, followed by
+tab-separated usage rows:
+
+```text
+WAY    KIND    UNIT_ID    MODULE    ABI
+```
+
+`WAY` is `static` or `dynamic` and `KIND` is `home` or `package`.
+Match each way against the corresponding provider ABI and use its home
+or full unit ID according to the row kind. Require a match in both ways.
+An unsupported or unproven request prints `ineligible`.

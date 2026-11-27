@@ -1,6 +1,7 @@
 module Main (main) where
 
 import CliWorker.Daemon (DaemonConfig (..), runDaemon)
+import CliWorker.IfaceCapability (ifaceCapabilityVersion, runIfaceCapability)
 import CliWorker.Socket (ignoreSigPipe)
 import GHC.Version (cProjectVersion)
 import System.Environment (getArgs)
@@ -35,6 +36,9 @@ main = do
   args <- getArgs
   case args of
     ["--ghc-api-version"] -> putStrLn cProjectVersion
+    ["--iface-capability-version"] -> print ifaceCapabilityVersion
+    "fingerprint" : _ -> runIfaceCapability args
+    "certify" : _ -> runIfaceCapability args
     _ -> case parseArgs args of
       Left err -> do
         hPutStrLn stderr ("ghc-worker-daemon: " ++ err)
