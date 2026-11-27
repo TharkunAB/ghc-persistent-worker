@@ -2,6 +2,17 @@
 
 ## 2026-11-27
 
+- Reuse a prepared dependency graph after `ghc-pkg recache` replaces the
+  global package cache with identical bytes. The worker compares complete
+  files up to 1 MiB and checks physical file stamps throughout each scan.
+  Changed package data or a replacement during a scan delegates to ordinary
+  GHC. Both linked edits in the GHC 10 self-build replaced the 219,248-byte
+  cache without changing its contents. On the 943-module Hadrian dependency
+  target after a verified identical recache, adding an import took 6.19 s
+  against 17.16 s with worker `aa03a00`. Removing it took 8.08 s against
+  13.65 s. Each direction ran once per worker on GHC 10.1.20261127. The
+  candidate recomputed one module each time and matched ordinary GHC.
+
 - Delegate dependency scans to ordinary GHC when a registered package can
   resolve a module from multiple interface directories. Moving an interface
   to an earlier directory changed stock `-M -include-pkg-deps` output while

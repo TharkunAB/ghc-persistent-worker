@@ -10,7 +10,7 @@ module CliWorker.DependencyScan (
 import GHC.Utils.Logger (Logger)
 
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
-import CliWorker.DependencyInputs (DependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, refreshDependencyInputs)
+import CliWorker.DependencyInputs (DependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, globalPackageCacheStamp, matchesGlobalPackageCacheStamp, refreshDependencyInputs, sameGlobalDependencyInputs)
 import CliWorker.MappedAbi (mappedAbiFingerprint)
 import Control.Exception (bracket, finally)
 import Control.Monad (guard, unless, when)
@@ -144,8 +144,8 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
     check reason ok = require reason (() <$ guard ok)
 
     scan diagnostics candidate = do
-      (settings, sources) <- case candidate of
-        Just p -> pure (hsc_dflags (preparedEnv p), preparedSources p)
+      (settings, sources, initialPackageStamp) <- case candidate of
+        Just p -> pure (hsc_dflags (preparedEnv p), preparedSources p, Nothing)
         Nothing -> do
           flags <- lift GHC.getSessionDynFlags
           (parsed, leftovers, warnings) <-
@@ -162,13 +162,14 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
           guard (not (gopt Opt_KeepTmpFiles settings))
           guard (all ((== Nothing) . snd) sourceArgs)
           let sources = map fst sourceArgs
+          packageStamp <- liftIO (globalPackageCacheStamp settings)
           lift (GHC.setSessionDynFlags settings)
           context <- lift GHC.getSession
           check "bypass: package interfaces depend on filesystem search"
             (all fixedImportLocation (listUnitInfo (ue_homeUnitState (hsc_unit_env context))))
           targets <- lift (traverse (\s -> GHC.guessTarget s Nothing Nothing) sources)
           lift (GHC.setTargets targets)
-          pure (settings, sources)
+          pure (settings, sources, Just packageStamp)
 
       makefile <- require "bypass: unsupported dependency output" (dependencyMakefile settings)
       context <- lift GHC.getSession
@@ -183,6 +184,8 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
           inputs prior discovered headers = refreshDependencyInputs prior root args settings discovered packageIncludes headers
 
       before <- liftIO (inputs (preparedInputs <$> candidate) previousSources oldHeaders) >>= require "bypass: initial input snapshot unavailable"
+      check "bypass: global package cache changed while loading package state"
+        (maybe True (`matchesGlobalPackageCacheStamp` before) initialPackageStamp)
       beforeMarkers <- liftIO (markerExistence (Map.keysSet oldMarkers))
       started <- liftIO getPOSIXTime
       changed <- case candidate of
@@ -284,7 +287,10 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
       -- the same sources and headers. New inputs need their own snapshot.
       after <- if previousSources == discovered && Set.fromList oldHeaders == Set.fromList currentHeaders
         then pure afterOld
-        else liftIO (inputs (Just afterOld) discovered currentHeaders) >>= require "bypass: final input snapshot unavailable"
+        else do
+          final <- liftIO (inputs (Just afterOld) discovered currentHeaders) >>= require "bypass: final input snapshot unavailable"
+          check "bypass: global inputs changed in final snapshot" (sameGlobalDependencyInputs afterOld final)
+          pure final
       check "bypass: newly discovered input changed near scan" (discoveredInputsPredateScan started before after)
       afterMarkers <- liftIO (markerExistence (Map.keysSet beforeMarkers `Set.union` Map.keysSet newMarkers))
       check "bypass: line marker existence changed during scan" $

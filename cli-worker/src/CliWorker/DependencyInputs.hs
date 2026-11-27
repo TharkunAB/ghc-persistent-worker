@@ -3,14 +3,14 @@
 
 -- | File and toolchain inputs to a cached Makefile dependency scan.
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
-module CliWorker.DependencyInputs (DependencyInputs, refreshDependencyInputs, changedDependencyInputs, discoveredInputsPredateScan) where
+module CliWorker.DependencyInputs (DependencyInputs, refreshDependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, globalPackageCacheStamp, matchesGlobalPackageCacheStamp, sameGlobalDependencyInputs) where
 #else
 module CliWorker.DependencyInputs () where
 #endif
 
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 import CliWorker.DependencyPackages (packageInputs)
-import Control.Exception (evaluate, try)
+import Control.Exception (bracket, evaluate, try)
 import Control.Monad (guard)
 import Data.ByteString.Char8 qualified as BS
 import Data.Char (toLower)
@@ -45,14 +45,18 @@ import System.FilePath (isAbsolute, normalise, takeDirectory, (</>))
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.OsPath (decodeFS)
 import System.Posix.Files (
+  FileStatus,
   deviceID,
   fileID,
   fileSize,
+  getFdStatus,
   getFileStatus,
   isRegularFile,
   modificationTimeHiRes,
   statusChangeTimeHiRes,
  )
+import System.Posix.IO (OpenFileFlags (nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.IO.ByteString qualified as Posix
 import System.Posix.Types (DeviceID, FileID, FileOffset)
 import System.Process (readProcessWithExitCode)
 
@@ -61,12 +65,73 @@ import System.Process (readProcessWithExitCode)
 data DependencyInputs = DependencyInputs
   [String]
   [(FilePath, FileStamp)]
+  PackageCache
   (Map.Map FilePath (Maybe [(FilePath, FileStamp)]))
   (Map.Map (FilePath, Bool) FilePlan)
   deriving stock (Eq)
 
 data FileStamp = Missing | Present POSIXTime DeviceID FileID FileOffset POSIXTime
   deriving stock (Eq)
+
+{- Note [Reusing a dependency scan after ghc-pkg recache]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Hadrian runs ghc-pkg recache after it copies a rebuilt library. The new
+package.cache can have the same bytes as its predecessor. Between requests,
+samePackageCache accepts this replacement when it can compare both files.
+It retains at most 1 MiB per prepared graph. Larger files use their stamps.
+
+Within a request, compare physical stamps before loading package state and
+across all input snapshots. A replacement during the scan can otherwise
+associate dependency rows with package state from a different file.
+-}
+
+-- | File stamp and optional contents of GHC's global package cache.
+data PackageCache = PackageCache FilePath FileStamp (Maybe BS.ByteString)
+  deriving stock (Eq)
+
+-- | Observe the global cache before GHC loads its package state.
+globalPackageCacheStamp :: DynFlags -> IO (Maybe FileStamp)
+globalPackageCacheStamp = stamp . globalPackageCachePath
+
+-- | Confirm the snapshot describes the package state GHC just loaded.
+matchesGlobalPackageCacheStamp :: Maybe FileStamp -> DependencyInputs -> Bool
+matchesGlobalPackageCacheStamp before (DependencyInputs _ _ (PackageCache _ current _) _ _) =
+  before == Just current
+
+-- | Keep global configuration physically unchanged across all snapshots
+-- from one scan, even when the final snapshot discovers additional files.
+sameGlobalDependencyInputs :: DependencyInputs -> DependencyInputs -> Bool
+sameGlobalDependencyInputs (DependencyInputs identity flags cache _ _) (DependencyInputs identity' flags' cache' _ _) =
+  identity == identity' && flags == flags' && cache == cache'
+
+-- | Locate the global cache selected by GHC.
+globalPackageCachePath :: DynFlags -> FilePath
+globalPackageCachePath dflags = globalPackageDatabasePath dflags </> "package.cache"
+
+-- | Compare caches between requests. See Note [Reusing a dependency scan after ghc-pkg recache].
+samePackageCache :: PackageCache -> PackageCache -> Bool
+samePackageCache (PackageCache path before old) (PackageCache path' after new) =
+  path == path'
+    && (before == after || case (old, new) of
+          (Just a, Just b) -> a == b
+          _ -> False)
+
+-- | Read the same regular file that supplied the path stamp. A short read,
+-- replacement, or oversized cache leaves only the physical stamp usable.
+packageCacheBytes :: FilePath -> FileStamp -> IO (Maybe BS.ByteString)
+packageCacheBytes path expected@(Present _ _ _ size _)
+  | size >= 0, size <= 1024 * 1024 = do
+      readResult <- tryIOError $ bracket (openFd path ReadOnly defaultFileFlags{nonBlock = True}) closeFd $ \fd -> do
+        before <- regularFileStamp <$> getFdStatus fd
+        if before /= Just expected
+          then pure Nothing
+          else do
+            bytes <- Posix.fdRead fd (fromIntegral size + 1)
+            after <- regularFileStamp <$> getFdStatus fd
+            current <- stamp path
+            pure (bytes <$ guard (BS.length bytes == fromIntegral size && before == after && current == before))
+      pure (either (const Nothing) id readResult)
+packageCacheBytes _ _ = pure Nothing
 
 -- | Sorted, unique candidate paths for a file in its source or header role.
 -- The candidate files are inspected even when the owning file is unchanged.
@@ -76,7 +141,7 @@ data FilePlan = FilePlan (Maybe FileStamp) (Maybe [FilePath])
 -- | Check files that had no stamp before GHC read them. A whole-second
 -- timestamp must precede the second in which the scan started.
 discoveredInputsPredateScan :: POSIXTime -> DependencyInputs -> DependencyInputs -> Bool
-discoveredInputsPredateScan started (DependencyInputs _ _ _ before) (DependencyInputs _ _ _ after) =
+discoveredInputsPredateScan started (DependencyInputs _ _ _ _ before) (DependencyInputs _ _ _ _ after) =
   all predates (Map.difference after before)
   where
     predates (FilePlan (Just (Present changed _ _ _ _)) _)
@@ -87,8 +152,8 @@ discoveredInputsPredateScan started (DependencyInputs _ _ _ before) (DependencyI
 -- | Return source and header keys whose stamps changed. A global change
 -- (for example, a package registration) invalidates the whole graph.
 changedDependencyInputs :: DependencyInputs -> DependencyInputs -> Maybe (Set FilePath)
-changedDependencyInputs (DependencyInputs args files previous _) (DependencyInputs args' files' current _)
-  | args /= args' || files /= files' = Nothing
+changedDependencyInputs (DependencyInputs args files db previous _) (DependencyInputs args' files' db' current _)
+  | args /= args' || files /= files' || not (samePackageCache db db') = Nothing
   | otherwise =
       Just $
         Set.filter changed (Map.keysSet previous `Set.union` Map.keysSet current)
@@ -138,7 +203,6 @@ refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs 
                   configFiles =
                     [ topDir dflags </> "settings"
                     , topDir dflags </> "targets" </> "default.target"
-                    , globalPackageDatabasePath dflags </> "package.cache"
                     ]
                       ++ maybeToList (ghcVersionFile dflags)
                       ++ toolFiles ++ packagePaths ++ unlitPaths
@@ -146,19 +210,27 @@ refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs 
                       ++ concatMap candidates ("ghcversion.h" : "stdc-predef.h" : forcedIncludes)
                   identity = cwd : argv ++ map show env ++ includeRoots
               tracked <- stamps (map absolute configFiles)
-              case tracked of
-                Nothing -> pure Nothing
-                Just flagsStamp -> do
+              let globalCachePath = absolute (globalPackageCachePath dflags)
+              globalCacheStamp <- stamp globalCachePath
+              case (tracked, globalCacheStamp) of
+                (Just flagsStamp, Just cacheStamp) -> do
+                  cacheBytes <- case prior of
+                    Just (DependencyInputs _ _ (PackageCache path oldStamp oldBytes) _ _)
+                      | path == globalCachePath && oldStamp == cacheStamp -> pure oldBytes
+                    _ -> packageCacheBytes globalCachePath cacheStamp
+                  let globalCache = PackageCache globalCachePath cacheStamp cacheBytes
                   let cachedPlans = case prior of
-                        Just (DependencyInputs oldIdentity oldFlags _ plans)
-                          | oldIdentity == identity && oldFlags == flagsStamp -> plans
+                        Just (DependencyInputs oldIdentity oldFlags oldCache _ plans)
+                          | oldIdentity == identity && oldFlags == flagsStamp
+                          , samePackageCache oldCache globalCache -> plans
                         _ -> Map.empty
                   files <- mapM (readOne includeRoots cachedPlans) allInputs
                   pure $ do
                     results <- sequenceA files
                     let (observations, plans) = unzip results
-                    pure (DependencyInputs identity flagsStamp
+                    pure (DependencyInputs identity flagsStamp globalCache
                             (Map.fromList observations) (Map.fromList plans))
+                _ -> pure Nothing
             _ -> pure Nothing
 
     readOne includeRoots cachedPlans (file, isHeader) = do
@@ -392,10 +464,14 @@ stamp path = do
   pure $ case result of
     Left err | isDoesNotExistError err -> Just Missing
     Left _ -> Nothing
-    Right st
-      | isRegularFile st ->
-          Just $ Present (statusChangeTimeHiRes st) (deviceID st) (fileID st) (fileSize st) (modificationTimeHiRes st)
-      | otherwise -> Nothing
+    Right st -> regularFileStamp st
+
+-- | Record the identity and timestamps of a regular file.
+regularFileStamp :: FileStatus -> Maybe FileStamp
+regularFileStamp st
+  | isRegularFile st =
+      Just $ Present (statusChangeTimeHiRes st) (deviceID st) (fileID st) (fileSize st) (modificationTimeHiRes st)
+  | otherwise = Nothing
 
 unique :: Ord a => [a] -> [a]
 unique = Set.toList . Set.fromList
