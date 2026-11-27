@@ -2,6 +2,19 @@
 
 ## 2026-11-27
 
+- Measure the opt-in decoded-interface cache on a linked GHC 10.1.20261127
+  self-build at `-O2`. With the same stage-matched worker, the forward edit
+  to `GHC.Utils.Misc` took 49.35 s with the cache off and 43.25 s with it on.
+  The reverse edit took 57.22 s and 36.04 s. Each direction ran once per
+  configuration with one dependency row regenerated out of 943. Times use
+  Hadrian’s build timer. A separate job verified the final linked build
+  after the timing job expired during its post-build checks. All four
+  runs compiled one module, skipped code generation for 302 others, and
+  produced the stock compiler and consumer. In two warmed serial replays
+  of those 302 checks, the median fell from 20.23 s to 14.50 s. Maximum
+  sampled compiler-daemon RSS rose from 419 MiB to 799 MiB. This option
+  requires `iface_cache_hook=yes` in the worker release metadata.
+
 - Rebuild and activate the Stage1 worker at `2a5a1d0` for the new
   GHC installation (compiler SHA-256 prefix `aac58b24`). The 956-module
   import edit took 0.552 s with the worker and 22.294 s with ordinary
