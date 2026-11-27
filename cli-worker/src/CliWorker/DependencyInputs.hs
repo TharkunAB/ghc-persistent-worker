@@ -53,6 +53,7 @@ import System.Posix.Files (
   modificationTimeHiRes,
   statusChangeTimeHiRes,
  )
+import System.Posix.Types (DeviceID, FileID, FileOffset)
 import System.Process (readProcessWithExitCode)
 
 -- | Reusable inputs for one dependency-scan configuration. Failed validation
@@ -64,7 +65,7 @@ data DependencyInputs = DependencyInputs
   (Map.Map FilePath FilePlan)
   deriving stock (Eq)
 
-data FileStamp = Missing | Present POSIXTime String
+data FileStamp = Missing | Present POSIXTime DeviceID FileID FileOffset POSIXTime
   deriving stock (Eq)
 
 -- | Content-derived candidate paths, retained only for the last scanned files.
@@ -78,7 +79,7 @@ discoveredInputsPredateScan :: POSIXTime -> DependencyInputs -> DependencyInputs
 discoveredInputsPredateScan started (DependencyInputs _ _ _ before) (DependencyInputs _ _ _ after) =
   all predates (Map.difference after before)
   where
-    predates (FilePlan (Just (Present changed _)) _)
+    predates (FilePlan (Just (Present changed _ _ _ _)) _)
       | changed == fromInteger (floor changed) = floor changed < (floor started :: Integer)
       | otherwise = changed < started
     predates _ = False
@@ -389,8 +390,7 @@ stamp path = do
     Left _ -> Nothing
     Right st
       | isRegularFile st ->
-          Just $ Present (statusChangeTimeHiRes st) $
-            show (deviceID st, fileID st, fileSize st, modificationTimeHiRes st)
+          Just $ Present (statusChangeTimeHiRes st) (deviceID st) (fileID st) (fileSize st) (modificationTimeHiRes st)
       | otherwise -> Nothing
 
 unique :: Ord a => [a] -> [a]

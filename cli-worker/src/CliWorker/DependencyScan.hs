@@ -215,7 +215,12 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
       afterOld <- liftIO (inputs (Just before) previousSources oldHeaders) >>= require "bypass: input snapshot unavailable after scan"
       check "bypass: inputs changed during scan" (afterOld == before)
       let discovered = Set.toList (Set.fromList (sources ++ map (msHsFilePath . snd) nodes))
-      after <- liftIO (inputs (Just afterOld) discovered (concatMap (rowHeaders . snd) rows)) >>= require "bypass: final input snapshot unavailable"
+          currentHeaders = concatMap (rowHeaders . snd) rows
+      -- The post-scan snapshot already covers all inputs when the graph keeps
+      -- the same sources and headers. New inputs need their own snapshot.
+      after <- if previousSources == discovered && Set.fromList oldHeaders == Set.fromList currentHeaders
+        then pure afterOld
+        else liftIO (inputs (Just afterOld) discovered currentHeaders) >>= require "bypass: final input snapshot unavailable"
       check "bypass: newly discovered input changed near scan" (discoveredInputsPredateScan started before after)
       scanEnv <- lift GHC.getSession
       neutralLogger <- liftIO initLogger
