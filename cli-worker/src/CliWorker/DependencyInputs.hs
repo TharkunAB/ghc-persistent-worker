@@ -11,7 +11,7 @@ module CliWorker.DependencyInputs () where
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 import CliWorker.DependencyPackages (packageInputs)
 import Control.Exception (bracket, evaluate, try)
-import Control.Monad (guard)
+import Control.Monad (guard, (>=>))
 import Data.ByteString.Char8 qualified as BS
 import Data.Char (toLower)
 import Data.List (isPrefixOf, isSuffixOf, stripPrefix)
@@ -30,15 +30,18 @@ import GHC.Driver.Session (
   globalPackageDatabasePath,
   pgm_L,
   pgm_P,
+  programName,
   showOpt,
   topDir,
   xopt,
  )
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Parser.Header (getOptions)
+import GHC.Platform (platformArchOS)
+import GHC.Unit.External.Database (UnitDbConfig (..), getUnitDbRefs)
 import GHC.Types.SourceError (SourceError, initSourceErrorContext)
 import GHC.Types.SrcLoc (unLoc)
-import System.Directory (canonicalizePath, findExecutable)
+import System.Directory (canonicalizePath, findExecutable, makeAbsolute)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (isAbsolute, normalise, takeDirectory, (</>))
@@ -85,17 +88,28 @@ across all input snapshots. A replacement during the scan can otherwise
 associate dependency rows with package state from a different file.
 -}
 
--- | File stamp and optional contents of GHC's global package cache.
-data PackageCache = PackageCache FilePath FileStamp (Maybe BS.ByteString)
+-- | Identity of the implicit global package cache for this scan.
+data GlobalPackageCacheStamp
+  = InactiveGlobalPackageCache
+  | ActiveGlobalPackageCache !FilePath !FileStamp
   deriving stock (Eq)
 
--- | Observe the global cache before GHC loads its package state.
-globalPackageCacheStamp :: DynFlags -> IO (Maybe FileStamp)
-globalPackageCacheStamp = stamp . globalPackageCachePath
+-- | File stamp and optional contents of GHC's global package cache.
+data PackageCache = PackageCache !GlobalPackageCacheStamp !(Maybe BS.ByteString)
+  deriving stock (Eq)
+
+-- | Observe the implicit global cache before GHC loads its package state.
+globalPackageCacheStamp :: DynFlags -> IO (Maybe GlobalPackageCacheStamp)
+globalPackageCacheStamp dflags = do
+  path <- normalise <$> makeAbsolute (globalPackageDatabasePath dflags </> "package.cache")
+  inactive <- either (const False) id <$> tryIOError (globalPackageCacheInactive dflags path)
+  if inactive
+    then pure (Just InactiveGlobalPackageCache)
+    else fmap (ActiveGlobalPackageCache path) <$> stamp path
 
 -- | Confirm the snapshot describes the package state GHC just loaded.
-matchesGlobalPackageCacheStamp :: Maybe FileStamp -> DependencyInputs -> Bool
-matchesGlobalPackageCacheStamp before (DependencyInputs _ _ (PackageCache _ current _) _ _) =
+matchesGlobalPackageCacheStamp :: Maybe GlobalPackageCacheStamp -> DependencyInputs -> Bool
+matchesGlobalPackageCacheStamp before (DependencyInputs _ _ (PackageCache current _) _ _) =
   before == Just current
 
 -- | Keep global configuration physically unchanged across all snapshots
@@ -104,17 +118,58 @@ sameGlobalDependencyInputs :: DependencyInputs -> DependencyInputs -> Bool
 sameGlobalDependencyInputs (DependencyInputs identity flags cache _ _) (DependencyInputs identity' flags' cache' _ _) =
   identity == identity' && flags == flags' && cache == cache'
 
--- | Locate the global cache selected by GHC.
-globalPackageCachePath :: DynFlags -> FilePath
-globalPackageCachePath dflags = globalPackageDatabasePath dflags </> "package.cache"
+{- Note [Inactive global package database]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Hadrian scans with an explicit in-place package DB and can disable the
+implicit installed DB. The installed package may be recopied and recached
+after every link. In that case its cache is unrelated to the scan.
+
+Use GHC's effective DB stack for the decision. Keep observing the global
+cache when an explicit DB resolves to the same cache file. Keep all existing
+explicit DB stamps. Restrict the exception to requests with an explicit
+disabled package environment, no user DB, and no package path override.
+-}
+
+globalPackageCacheInactive :: DynFlags -> FilePath -> IO Bool
+globalPackageCacheInactive dflags cachePath
+  | packageEnv dflags /= Just "-" = pure False
+  | otherwise = do
+      packagePath <- lookupEnv "GHC_PACKAGE_PATH"
+      case packagePath of
+        Just _ -> pure False
+        Nothing -> do
+          refs <- getUnitDbRefs UnitDbConfig
+            { unitDbConfigFlagsDB = packageDBFlags dflags
+            , unitDbConfigProgramName = programName dflags
+            , unitDbConfigDBName = "package.conf.d"
+            , unitDbConfigPlatformArchOS = platformArchOS (targetPlatform dflags)
+            , unitDbConfigGlobalDB = globalPackageDatabasePath dflags
+            , unitDbConfigGHCDir = topDir dflags
+            }
+          if any (`elem` refs) [GlobalPkgDb, UserPkgDb]
+            then pure False
+            else do
+              global <- canonicalizePath cachePath
+              globalStamp <- stamp cachePath
+              aliases <- traverse (decodeFS >=> matches global globalStamp) [db | PkgDbPath db <- refs]
+              pure (not (or aliases))
+  where
+    matches global globalStamp db = do
+      let path = db </> "package.cache"
+      alias <- canonicalizePath path
+      aliasStamp <- stamp path
+      pure (alias == global || sameIdentity globalStamp aliasStamp)
+    sameIdentity (Just (Present _ dev inode _ _)) (Just (Present _ dev' inode' _ _)) =
+      dev == dev' && inode == inode'
+    sameIdentity _ _ = False
 
 -- | Compare caches between requests. See Note [Reusing a dependency scan after ghc-pkg recache].
 samePackageCache :: PackageCache -> PackageCache -> Bool
-samePackageCache (PackageCache path before old) (PackageCache path' after new) =
-  path == path'
-    && (before == after || case (old, new) of
-          (Just a, Just b) -> a == b
-          _ -> False)
+samePackageCache (PackageCache before old) (PackageCache after new) =
+  before == after || case (before, after, old, new) of
+    (ActiveGlobalPackageCache path _, ActiveGlobalPackageCache path' _, Just a, Just b) ->
+      path == path' && a == b
+    _ -> False
 
 -- | Read the same regular file that supplied the path stamp. A short read,
 -- replacement, or oversized cache leaves only the physical stamp usable.
@@ -210,15 +265,16 @@ refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs 
                       ++ concatMap candidates ("ghcversion.h" : "stdc-predef.h" : forcedIncludes)
                   identity = cwd : argv ++ map show env ++ includeRoots
               tracked <- stamps (map absolute configFiles)
-              let globalCachePath = absolute (globalPackageCachePath dflags)
-              globalCacheStamp <- stamp globalCachePath
-              case (tracked, globalCacheStamp) of
+              current <- globalPackageCacheStamp dflags
+              case (tracked, current) of
                 (Just flagsStamp, Just cacheStamp) -> do
                   cacheBytes <- case prior of
-                    Just (DependencyInputs _ _ (PackageCache path oldStamp oldBytes) _ _)
-                      | path == globalCachePath && oldStamp == cacheStamp -> pure oldBytes
-                    _ -> packageCacheBytes globalCachePath cacheStamp
-                  let globalCache = PackageCache globalCachePath cacheStamp cacheBytes
+                    Just (DependencyInputs _ _ (PackageCache oldStamp oldBytes) _ _)
+                      | oldStamp == cacheStamp -> pure oldBytes
+                    _ -> case cacheStamp of
+                      InactiveGlobalPackageCache -> pure Nothing
+                      ActiveGlobalPackageCache path fileStamp -> packageCacheBytes path fileStamp
+                  let globalCache = PackageCache cacheStamp cacheBytes
                   let cachedPlans = case prior of
                         Just (DependencyInputs oldIdentity oldFlags oldCache _ plans)
                           | oldIdentity == identity && oldFlags == flagsStamp

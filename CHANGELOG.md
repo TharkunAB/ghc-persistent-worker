@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Retain the `-M` dependency graph when GHC disables both the installed
+  global and user package databases and the installed global cache changes.
+  The worker keeps checking explicitly selected database paths, including
+  aliases of the installed database. In one replay of Hadrian's 943-module
+  scan on GHC 10.1.20261127, the old worker delegated after the cache was
+  reordered and took 22.32 s. The new worker regenerated one row in
+  0.89 s. The Makefile, backup and diagnostics matched ordinary GHC.
+  The replay shared the machine with other jobs.
+
 - Add optional interface fingerprint and certificate commands to
   `ghc-worker-daemon`. The commands require a GHC API that provides
   `fingerprintNormalizedIface` and `computeIfaceHash`. The build probes
