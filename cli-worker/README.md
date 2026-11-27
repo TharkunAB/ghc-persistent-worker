@@ -44,6 +44,15 @@ that the worker regenerated one of four modules. Source warnings can require
 a module to be checked on every scan. Active package environment files, custom
 preprocessors and unsupported compiler settings run through the underlying GHC.
 
+For an experimental disk cache, create a private directory and set
+`GHC_WORKER_CPP_CACHE` to its absolute path. Use the directory with an
+immutable worker release and its matching GHC libraries. The worker can
+skip a full parse for an unchanged module previously parsed without
+diagnostics or CPP prerequisites. It still discovers the graph and
+resolves imports through GHC on a fresh scan. A trace such as
+`full 10 cpp-cache 4/6` reports four hits among six eligible modules.
+The worker ignores a damaged cache file and leaves it in place.
+
 ## Build
 
 Build both executables and a ready-to-use toolchain wrapper directory against any GHC binary:

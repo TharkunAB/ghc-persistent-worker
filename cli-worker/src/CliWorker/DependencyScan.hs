@@ -29,7 +29,7 @@ import GHC.Data.EnumSet qualified as EnumSet
 import GHC.Data.FastString (mkFastString, unpackFS)
 import GHC.Data.Graph.Directed (SCC (..))
 import GHC.Data.Maybe (MaybeErr (..))
-import GHC.Data.StringBuffer (StringBuffer (..), hGetStringBuffer)
+import GHC.Data.StringBuffer (StringBuffer (..), hGetStringBuffer, lexemeToString)
 import GHC.Driver.Config.Logger (initLogFlags)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Env (HscEnv (..), hsc_known_home_modules, hsc_mod_graph, setModuleGraph)
@@ -65,7 +65,8 @@ import GHC.Utils.TmpFs (TempDir (..), cleanTempDirs, cleanTempFiles, initTmpFs, 
 import System.Directory (copyFile, doesFileExist, getCurrentDirectory, removeFile, renameFile)
 import System.Environment (getExecutablePath, lookupEnv)
 import System.IO (IOMode (ReadMode), hClose, openBinaryTempFile, openBinaryTempFileWithDefaultPermissions, withBinaryFile)
-import System.IO.Error (tryIOError)
+import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.Posix.Files (getSymbolicLinkStatus, isRegularFile)
 import System.FilePath (isAbsolute, makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
 
 -- | Prepared scans in order of use. See Note [Retaining a large dependency graph].
@@ -275,7 +276,7 @@ scanDependencies (DependencyScanner libdir state executableHash) logger args@("-
         mapM_ snd (reverse analysisDiagnostics)
         case cache of
           Just (path, _, entries) | not (certified `Set.isSubsetOf` entries) ->
-            writeCppCache path (certified `Set.union` entries)
+            writeCppCache path (certified `Set.union` Set.fromList (Map.elems hits)) entries
           _ -> pure ()
       let summary = case (reusable, length dirty) of
             (True, 0) -> "hit " ++ show (length nodes)
@@ -385,8 +386,9 @@ collectMarkerPaths settings dirty = runMaybeT $ Map.fromList <$> traverse collec
 -- | Return a superset of paths for plain GNU CPP markers. The full parser
 -- handles Haskell LINE pragmas and every other beginning-of-line hash.
 simpleMarkerNames :: StringBuffer -> Maybe [FilePath]
-simpleMarkerNames StringBuffer{buf, cur, len}
+simpleMarkerNames buffer@StringBuffer{buf, cur, len}
   | pragma contents = Nothing
+  | any (`BS.isInfixOf` contents) (map BS8.pack ["\r#", "\f#"]) = Nothing
   | otherwise = markers contents
   where
     contents = fromForeignPtr buf cur (len - cur)
@@ -394,8 +396,10 @@ simpleMarkerNames StringBuffer{buf, cur, len}
       (_, rest) | BS8.null rest -> False
       (_, rest) ->
         let body = BS8.drop 3 rest
-            namePrefix = BS8.take 4 (BS8.dropWhile isSpace body)
-        in BS8.any (not . isAscii) namePrefix || BS8.map toLower namePrefix == BS8.pack "line" || pragma body
+            start = len - BS.length body
+            decoded = lexemeToString buffer{cur = start} (BS.length body)
+            name = map toLower (take 6 (dropWhile isSpace decoded))
+         in "line" `isPrefixOf` name || name == "column" || pragma body
 
     markers bytes = case BS8.uncons bytes of
       Just ('#', body) -> do
@@ -426,7 +430,11 @@ certificate records a successful parse with no diagnostics and no extra
 source files. On a hit, GHC still discovers modules and resolves imports.
 Turning off the CPP dependency step for that module emits the same rows.
 Only ordinary marker-free and plugin-free modules can get certificates.
-Use a private cache with an immutable worker and matching GHC libraries.
+ParserOpts supplies the effective extension and built-in warning flags.
+The stock parser has no category-based warning of its own. The same argv
+and raw source supply the category flags. Plugins can change parser
+diagnostics and are excluded.
+Use a private cache directory with an immutable worker and matching GHC libraries.
 -}
 
 -- | Load certificates for this worker, working directory and argument vector.
@@ -436,7 +444,8 @@ openCppCache ::
 openCppCache executableHash root libdir args = do
   configured <- lookupEnv "GHC_WORKER_CPP_CACHE"
   case configured of
-    Just path | isAbsolute path -> do
+    Just directory | isAbsolute directory -> do
+      let path = directory </> "empty-cpp-v2.cache"
       result <- tryIOError do
         previous <- readIORef executableHash
         identity <- case previous of
@@ -445,30 +454,49 @@ openCppCache executableHash root libdir args = do
             digest <- getExecutablePath >>= getFileHash
             writeIORef executableHash (Just digest)
             pure digest
-        loaded <- tryIOError (withBinaryFile path ReadMode (`BS.hGet` (cppCacheLimit + 1)))
-        let entries = case loaded of
-              Right bytes | BS.length bytes <= cppCacheLimit
-                , version : rows <- BS8.lines bytes
-                , version == cppCacheVersion
-                , all valid rows -> Set.fromList rows
-              _ -> Set.empty
-        pure (path, fingerprintString (show (identity, root, libdir, args)), entries)
-      pure (either (const Nothing) Just result)
+        entries <- readCppCache path
+        pure $ (path, fingerprintString (show (identity, root, libdir, args)),) <$> entries
+      pure (either (const Nothing) id result)
     _ -> pure Nothing
+
+-- | Treat an unrecognized or damaged file as a miss and leave it in place.
+readCppCache :: FilePath -> IO (Maybe (Set.Set BS.ByteString))
+readCppCache path = do
+  status <- tryIOError (getSymbolicLinkStatus path)
+  loaded <- case status of
+    Right info | isRegularFile info ->
+      tryIOError (withBinaryFile path ReadMode (`BS.hGet` (cppCacheLimit + 1)))
+    _ -> pure (BS.empty <$ status)
+  pure $ case loaded of
+    Left err | isDoesNotExistError err -> Just Set.empty
+    Right bytes | BS.length bytes <= cppCacheLimit -> do
+      (tag : checksum : rows) <- pure (BS8.lines bytes)
+      guard (tag == cppCacheVersion && all valid rows)
+      guard (checksum == cppCacheChecksum (BS8.unlines rows))
+      pure (Set.fromList rows)
+    _ -> Nothing
   where
     valid row = BS.length row == 32 && BS8.all isHexDigit row
 
 cppCacheVersion :: BS.ByteString
-cppCacheVersion = BS8.pack "ghc-worker-empty-cpp-v1"
+cppCacheVersion = BS8.pack "ghc-worker-empty-cpp-v2"
 
 cppCacheLimit :: Int
 cppCacheLimit = 1024 * 1024
 
+cppCacheChecksum :: BS.ByteString -> BS.ByteString
+cppCacheChecksum = BS8.pack . show . fingerprintByteString
+
 -- | Atomically replace the bounded certificate set.
-writeCppCache :: FilePath -> Set.Set BS.ByteString -> IO ()
-writeCppCache path entries = do
-  let bytes = BS8.unlines (cppCacheVersion : Set.toAscList entries)
-  unless (BS.length bytes > cppCacheLimit) do
+writeCppCache :: FilePath -> Set.Set BS.ByteString -> Set.Set BS.ByteString -> IO ()
+writeCppCache path certified previous = do
+  let maxEntries = (cppCacheLimit - BS.length cppCacheVersion - 34) `div` 33
+      newest = Set.take maxEntries certified
+      older = Set.take (maxEntries - Set.size newest) (previous `Set.difference` newest)
+      payload = BS8.unlines (Set.toAscList (newest `Set.union` older))
+      bytes = BS8.unlines [cppCacheVersion, cppCacheChecksum payload] <> payload
+  existing <- readCppCache path
+  unless (existing == Nothing) do
     _ <- tryIOError $
       bracket
         (openBinaryTempFile (takeDirectory path) ".ghc-worker-cpp.tmp")
@@ -495,17 +523,16 @@ emptyCppKey context salt summary = do
   case GHC.ms_parsed_mod summary of
     Just _ -> Nothing
     Nothing -> pure ()
-  StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
+  buffer@StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
+  [] <- simpleMarkerNames buffer
   let bytes = fromForeignPtr buf cur (len - cur)
-      lower = BS8.map toLower bytes
-  guard (BS8.all isAscii bytes)
-  guard (not (BS8.pack "line" `BS.isInfixOf` lower || BS8.pack "column" `BS.isInfixOf` lower))
-  guard (all (not . BS8.isPrefixOf (BS8.singleton '#') . BS8.dropWhile isSpace) (BS8.lines bytes))
   pure $ BS8.pack $ show $ fingerprintString $ show
     ( salt, path, GHC.ms_hs_hash summary, fingerprintByteString bytes, extensions
     , warningFlagsKey (diag_warning_flags diagnostic)
     , warningFlagsKey (diag_fatal_warning_flags diagnostic)
     , diag_warn_is_error diagnostic
+    , diag_reverse_errors diagnostic
+    , diag_max_errors diagnostic
     )
 
 -- | Get CPP inputs, using rendered rows when they have an unambiguous format.

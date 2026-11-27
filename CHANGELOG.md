@@ -2,8 +2,8 @@
 
 ## 2026-11-27
 
-- Opt in with `GHC_WORKER_CPP_CACHE=/absolute/path` to retain empty
-  CPP dependency results across daemon restarts. Use a private cache file
+- Opt in with `GHC_WORKER_CPP_CACHE=/absolute/cache-directory` to retain empty
+  CPP dependency results across daemon restarts. Use a private, existing directory
   for an immutable worker release and its matching GHC libraries. GHC still
   discovers modules and resolves imports during a fresh scan. The cache
   skips parsing only for certified marker-free buffers.
