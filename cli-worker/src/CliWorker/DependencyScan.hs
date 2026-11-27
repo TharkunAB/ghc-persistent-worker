@@ -17,25 +17,31 @@ import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
-import Data.Char (isAscii, isSpace)
+import Data.ByteString.Internal (fromForeignPtr)
+import Data.Char (isAscii, isSpace, toLower)
 import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC qualified
-import GHC.Data.FastString (unpackFS)
+import GHC.Data.FastString (mkFastString, unpackFS)
 import GHC.Data.Graph.Directed (SCC (..))
 import GHC.Data.Maybe (MaybeErr (..))
+import GHC.Data.StringBuffer (StringBuffer (..), hGetStringBuffer)
 import GHC.Driver.Config.Logger (initLogFlags)
+import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Env (HscEnv (..), hsc_known_home_modules, hsc_mod_graph, setModuleGraph)
 import GHC.Driver.Flags (GeneralFlag (Opt_KeepTmpFiles))
 import GHC.Driver.MakeFile (doMkDependModuleGraph)
 import GHC.Driver.Monad (Session (Session), reflectGhc)
 import GHC.Driver.Session (DynFlags (..), GhcMode (MkDepend), gopt, xopt)
 import GHC.LanguageExtensions.Type qualified as LangExt
+import GHC.Parser qualified as Parser
+import GHC.Parser.Lexer (P (unP), PState (srcfiles), ParseResult (..), initParserState)
 import GHC.Types.Error (MessageClass (MCDiagnostic, MCInfo), Severity (..), isEmptyMessages)
-import GHC.Types.SrcLoc (noLoc, noSrcSpan, srcSpanFileName_maybe, unLoc)
+import GHC.Types.SourceFile (HscSource (HsigFile))
+import GHC.Types.SrcLoc (mkRealSrcLoc, noLoc, noSrcSpan, srcSpanFileName_maybe, unLoc)
 import GHC.Unit.Env (preloadUnitsInfo)
 import GHC.Unit.Info (collectIncludeDirs)
 import GHC.Unit.Module.Graph (
@@ -52,7 +58,7 @@ import GHC.Utils.Fingerprint (Fingerprint, fingerprint0)
 import GHC.Utils.Logger (initLogger, logFlags, pushLogHook, putLogMsg, setLogFlags)
 import GHC.Utils.Misc (Direction (Forwards), escapeSpaces, reslash)
 import GHC.Utils.Outputable (text)
-import GHC.Utils.TmpFs (cleanTempDirs, cleanTempFiles, initTmpFs, withSystemTempDirectory)
+import GHC.Utils.TmpFs (TempDir (..), cleanTempDirs, cleanTempFiles, initTmpFs, withSystemTempDirectory)
 import System.Directory (copyFile, doesFileExist, getCurrentDirectory, removeFile, renameFile)
 import System.Environment (lookupEnv)
 import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
@@ -73,6 +79,7 @@ data Prepared = Prepared
   , preparedInputs :: DependencyInputs
   , preparedRows :: Map.Map NodeKey CachedRows
   , preparedWarningSources :: Set.Set FilePath
+  , preparedMarkerExistence :: Map.Map FilePath Bool
   }
 
 data CachedRows = CachedRows
@@ -80,6 +87,7 @@ data CachedRows = CachedRows
   , rowStart :: BS.ByteString
   , rowEdges :: [(NodeKey, Maybe FilePath)]
   , rowHeaders :: [FilePath]
+  , rowMarkerPaths :: Set.Set FilePath
   , rowBytes :: [BS.ByteString]
   }
 
@@ -160,10 +168,12 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
         Succeeded units -> pure (collectIncludeDirs units)
       let oldRows = maybe Map.empty preparedRows candidate
           oldHeaders = concatMap rowHeaders (Map.elems oldRows)
+          oldMarkers = maybe Map.empty preparedMarkerExistence candidate
           previousSources = maybe sources preparedDiscovered candidate
           inputs prior discovered headers = refreshDependencyInputs prior root args settings discovered packageIncludes headers
 
       before <- liftIO (inputs (preparedInputs <$> candidate) previousSources oldHeaders) >>= require "bypass: initial input snapshot unavailable"
+      beforeMarkers <- liftIO (markerExistence (Map.keysSet oldMarkers))
       started <- liftIO getPOSIXTime
       changed <- case candidate of
         Nothing -> pure Set.empty
@@ -171,8 +181,11 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
       let reusable = case candidate of
             Nothing -> False
             Just _ -> True
+          changedMarkers = Map.keysSet (Map.differenceWith sameExistence beforeMarkers oldMarkers)
           affected ms = any ((`Set.member` changed) . normalise)
-            (msHsFilePath ms : maybe [] rowHeaders (Map.lookup (summaryKey ms) oldRows))
+            (msHsFilePath ms : maybe [] rowHeaders prior)
+            || maybe False (not . Set.disjoint changedMarkers . rowMarkerPaths) prior
+            where prior = Map.lookup (summaryKey ms) oldRows
           warningSources = maybe Set.empty preparedWarningSources candidate
           invalidate ms
             | affected ms || sourceKey root (msHsFilePath ms) `Set.member` warningSources = ms{GHC.ms_hs_hash = fingerprint0}
@@ -209,6 +222,8 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
           graphSources = Set.fromList [sourceKey root (msHsFilePath ms) | (_, ms) <- nodes]
       check "bypass: diagnostic outside known source files" (warningOwners `Set.isSubsetOf` graphSources)
       liftIO (writeIORef diagnostics [])
+      markerPaths <- liftIO (collectMarkerPaths settings dirty) >>= require "bypass: line markers unavailable"
+      newMarkers <- liftIO (markerExistence (Set.unions (Map.elems markerPaths)))
       newRows <- if null dirty then pure Map.empty else lift (renderRows settings fragment fragmentOrder)
       check "bypass: diagnostic from Makefile emitter" =<< liftIO (null <$> readIORef diagnostics)
       headers <- lift (collectHeaders settings newRows dirty)
@@ -218,7 +233,8 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
         cached <- case reuse node ms of
           Just prior -> Just prior
           Nothing -> CachedRows (GHC.ms_hs_hash ms) <$> Map.lookup key starts
-                       <*> pure (dependencies node) <*> Map.lookup key newHeaders <*> Map.lookup key newRows
+                       <*> pure (dependencies node) <*> Map.lookup key newHeaders
+                       <*> Map.lookup key markerPaths <*> Map.lookup key newRows
         pure (key, cached)) nodes
       afterOld <- liftIO (inputs (Just before) previousSources oldHeaders) >>= require "bypass: input snapshot unavailable after scan"
       check "bypass: inputs changed during scan" (afterOld == before)
@@ -230,6 +246,10 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
         then pure afterOld
         else liftIO (inputs (Just afterOld) discovered currentHeaders) >>= require "bypass: final input snapshot unavailable"
       check "bypass: newly discovered input changed near scan" (discoveredInputsPredateScan started before after)
+      afterMarkers <- liftIO (markerExistence (Map.keysSet beforeMarkers `Set.union` Map.keysSet newMarkers))
+      check "bypass: line marker existence changed during scan" $
+        beforeMarkers `Map.isSubmapOf` afterMarkers && newMarkers `Map.isSubmapOf` afterMarkers
+      let currentMarkers = Map.restrictKeys afterMarkers (Set.unions (map (rowMarkerPaths . snd) rows))
       scanEnv <- lift GHC.getSession
       neutralLogger <- liftIO initLogger
       liftIO $ do
@@ -239,7 +259,11 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
             (True, 0) -> "hit " ++ show (length nodes)
             (True, n) -> "partial " ++ show n ++ "/" ++ show (length nodes)
             _ -> "full " ++ show (length nodes)
-      pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners, summary)
+      pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners currentMarkers, summary)
+
+    sameExistence new old
+      | new == old = Nothing
+      | otherwise = Just new
 
     summaryKey ms = mkNodeKey (ModuleNode [] (ModuleNodeCompile ms))
 
@@ -270,6 +294,62 @@ parse here only finds CPP inputs. It must not emit a second set of warnings.
 
 sourceKey :: FilePath -> FilePath -> FilePath
 sourceKey root path = normalise (root </> path)
+
+-- | Observe the same existence predicate as the stock parser. A LINE path
+-- can name a missing file. If the file appears, GHC adds a prerequisite.
+markerExistence :: Set.Set FilePath -> IO (Map.Map FilePath Bool)
+markerExistence paths =
+  Map.fromAscList <$> traverse (\path -> (path,) <$> doesFileExist path) (Set.toAscList paths)
+
+-- | Collect LINE paths before GHC filters them by existence. Use the exact
+-- parser and preprocessed input so that CPP and Unlit can generate markers.
+collectMarkerPaths ::
+  DynFlags -> [(ModuleGraphNode, GHC.ModSummary)] -> IO (Maybe (Map.Map NodeKey (Set.Set FilePath)))
+collectMarkerPaths settings dirty = runMaybeT $ Map.fromList <$> traverse collect dirty
+  where
+    collect (node, summary)
+      | not (depIncludeCppDeps settings) = pure (mkNodeKey node, Set.empty)
+      | otherwise = do
+          let flags = GHC.ms_hspp_opts summary
+              file = GHC.ms_hspp_file summary
+              source = normalise <$> GHC.ml_hs_file (GHC.ms_location summary)
+              TempDir tmp = tmpDir flags
+              selector
+                | GHC.ms_hsc_src summary == HsigFile = Parser.parseSignature
+                | otherwise = Parser.parseModule
+          buffer <- MaybeT $ either (const Nothing) Just <$> tryIOError
+            (maybe (hGetStringBuffer file) pure (GHC.ms_hspp_buf summary))
+          paths <- if hasMarkerSyntax buffer
+            then do
+              let location = mkRealSrcLoc (mkFastString file) 1 1
+              MaybeT $ pure $ case unP selector (initParserState (initParserOpts flags) buffer location) of
+                PFailed _ -> Nothing
+                POk state _ -> Just $ Set.fromList
+                  [ path
+                  | name <- map unpackFS (srcfiles state)
+                  , not ("<" `isPrefixOf` name)
+                  , let path = normalise name
+                  , path /= normalise file
+                  , Just path /= source
+                  , not (tmp `isPrefixOf` path)
+                  ]
+            else pure Set.empty
+          pure (mkNodeKey node, paths)
+
+-- | Check the opening syntax only. The lexer matches CPP markers at the
+-- start of a line and permits whitespace and mixed case in Haskell pragmas.
+hasMarkerSyntax :: StringBuffer -> Bool
+hasMarkerSyntax StringBuffer{buf, cur, len} =
+  BS8.isPrefixOf (BS8.pack "#") contents || BS8.isInfixOf (BS8.pack "\n#") contents || pragma contents
+  where
+    contents = fromForeignPtr buf cur (len - cur)
+    pragma bytes = case BS8.breakSubstring (BS8.pack "{-#") bytes of
+      (_, rest) | BS8.null rest -> False
+      (_, rest) ->
+        let body = BS8.drop 3 rest
+            name = BS8.dropWhile isSpace body
+            nonAsciiStart = maybe False (not . isAscii . fst) (BS8.uncons name)
+        in nonAsciiStart || BS8.map toLower (BS8.take 4 name) == BS8.pack "line" || pragma body
 
 -- | Get CPP inputs, using rendered rows when they have an unambiguous format.
 collectHeaders ::
