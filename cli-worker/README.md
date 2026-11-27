@@ -27,8 +27,10 @@ You can build it directly against an unreleased Stage 1 GHC tree without Hackage
 
 On the supported GHC 10.1 API, repeat the same `ghc -M` command from the same
 working directory. The daemon keeps module graphs and Makefile rows for its two most recent
-scan configurations in memory. It checks source files, CPP includes, include search paths and
-package configuration before it reuses rows. The first scan after a daemon
+scans. It can also keep one older graph that has more modules than both recent graphs
+combined. This lets small package scans run between edits to the compiler package.
+Before reusing rows, the worker checks source files, CPP includes, source line
+markers, include search paths and package configuration. The first scan after a daemon
 restart populates the cache again. Other GHC versions use their ordinary
 dependency scanner.
 

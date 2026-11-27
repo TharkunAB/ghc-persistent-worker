@@ -17,8 +17,9 @@
   imports and diagnostics that could write to a previous request's closed
   handle. Package configuration and compiler startup are still shared.
 
-- Retain the two most recent dependency scan configurations in each daemon.
-  Alternating between two packages can now reuse both scans.
+- Retain the two most recent dependency scans. Keep one older graph when its
+  module count exceeds both recent graphs combined. A compiler edit can reuse
+  its large graph after Hadrian scans several small packages.
 - Compare file metadata directly during dependency validation. Reuse the
   post-scan snapshot when the source and header sets are unchanged.
 
