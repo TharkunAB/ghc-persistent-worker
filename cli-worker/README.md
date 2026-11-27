@@ -96,9 +96,9 @@ scans and does not measure native compilation or memory.
   - `hadrian/build test --test-compiler=/path/to/out-bindir/ghc --test-have-intree-files`
 - Hadrian Stage 0 bootstrap compiler (`hadrian/cfg/system.config`):
   - `system-ghc = /path/to/out-bindir/ghc`
-  - Run Hadrian with `GHC_WORKER_DEPS_ONLY=1` while the worker's handling of
-    home-unit instances in `-c` requests is incomplete. This keeps dependency
-    scanning enabled and compiles modules with the configured GHC.
+  - Set `GHC_WORKER_DEPS_ONLY=1` to restrict the worker to dependency scans.
+    Leave it unset to use the one-shot worker for supported Haskell `-c` requests.
+    In-tree build stages need a worker built with that stage's compiler.
 - Cabal:
   - `cabal build --with-compiler=/path/to/out-bindir/ghc`
 

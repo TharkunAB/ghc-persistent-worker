@@ -91,6 +91,20 @@ HS
       cat first.trace warm.trace edit.trace > "$release/smoke-trace"
     fi
 
+    # Check a home instance in a second one-shot request.
+    printf 'module Instance where\ndata T = T deriving Show\n' > Instance.hs
+    printf 'module Client where\nimport Instance\nvalue :: String\nvalue = show T\n' > Client.hs
+    for module in Instance Client; do
+      "$real_ghc" -package-env - -O2 -fforce-recomp -c "$module.hs" >&2
+      cp "$module.hi" "$module.stock-hi"
+      cp "$module.o" "$module.stock-o"
+    done
+    for module in Instance Client; do
+      GHC_WORKER_STRICT=1 "$release/ghc" -package-env - -O2 -fforce-recomp -c "$module.hs" >&2
+      cmp "$module.stock-hi" "$module.hi"
+      cmp "$module.stock-o" "$module.o"
+    done
+
     cp initial-dependencies "$release/smoke-dependencies"
   )
   {

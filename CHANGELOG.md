@@ -2,6 +2,11 @@
 
 ## 2026-11-27
 
+- Run Haskell `-c` requests through GHC's one-shot pipeline and give each
+  request fresh interface state. This fixes missing home instances, boot-only
+  imports and diagnostics that could write to a previous request's closed
+  handle. Package configuration and compiler startup are still shared.
+
 - Retain the two most recent dependency scan configurations in each daemon.
   Alternating between two packages can now reuse both scans.
 - Compare file metadata directly during dependency validation. Reuse the
