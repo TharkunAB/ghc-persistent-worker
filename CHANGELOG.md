@@ -11,6 +11,14 @@
   retains its graph after a byte-identical recache. Stage1 starts a
   fresh daemon in that case.
 
+  On GHC 10.1.20261127, rebuilding and linking the compiler after a
+  `GHC.Utils.Misc` edit took 34.44 s with the warm worker and Hadrian's
+  dependency grouping, versus 67.43 s with ordinary GHC. The reverse edit took
+  37.74 s versus 45.28 s. Each direction ran once per configuration at
+  `-O2`. The worker started with a prepared graph and a byte-identical
+  package recache. The linked compiler, libraries, checked artifacts for
+  295 modules and a runnable GHC API consumer matched stock.
+
 - Reuse a prepared dependency graph after `ghc-pkg recache` replaces the
   global package cache with identical bytes. The worker compares complete
   files up to 1 MiB and checks physical file stamps throughout each scan.
