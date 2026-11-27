@@ -2,6 +2,13 @@
 
 ## 2026-11-27
 
+- Delegate dependency scans to ordinary GHC when a registered package can
+  resolve a module from multiple interface directories. Moving an interface
+  to an earlier directory changed stock `-M -include-pkg-deps` output while
+  the package database stayed unchanged. The worker now reports the same
+  dependency path. The Stage1 compiler package database still supports warm
+  scans.
+
 - Activate `928ff33` for Stage0 and Stage1 to apply the source/header
   validation fix. On the 956-module import edit, the previous and new
   workers took 0.739 and 0.679 s at Stage0 and 0.697 and 0.711 s at

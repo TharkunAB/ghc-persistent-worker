@@ -48,8 +48,8 @@ import GHC.Parser.Lexer (P (unP), PState (srcfiles), ParseResult (..), ParserOpt
 import GHC.Types.Error (MessageClass (MCDiagnostic, MCInfo), Severity (..), isEmptyMessages)
 import GHC.Types.SourceFile (HscSource (HsigFile))
 import GHC.Types.SrcLoc (mkRealSrcLoc, noLoc, noSrcSpan, srcSpanFileName_maybe, unLoc)
-import GHC.Unit.Env (preloadUnitsInfo)
-import GHC.Unit.Info (collectIncludeDirs)
+import GHC.Unit.Env (preloadUnitsInfo, ue_homeUnitState)
+import GHC.Unit.Info (collectIncludeDirs, unitExposedModules, unitHiddenModules, unitImportDirs)
 import GHC.Unit.Module.Graph (
   ModuleGraphNode (..),
   ModuleNodeEdge (edgeTargetKey),
@@ -60,6 +60,7 @@ import GHC.Unit.Module.Graph (
   mkNodeKey,
  )
 import GHC.Unit.Module.ModSummary (msHiFilePath, msHsFileOsPath, msHsFilePath, msObjFileOsPath, msObjFilePath)
+import GHC.Unit.State (listUnitInfo)
 import GHC.Utils.Error (DiagOpts (..))
 import GHC.Utils.Fingerprint (Fingerprint, fingerprint0, fingerprintByteString, fingerprintString)
 import GHC.Utils.Logger (initLogger, logFlags, pushLogHook, putLogMsg, setLogFlags)
@@ -162,6 +163,9 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
           guard (all ((== Nothing) . snd) sourceArgs)
           let sources = map fst sourceArgs
           lift (GHC.setSessionDynFlags settings)
+          context <- lift GHC.getSession
+          check "bypass: package interfaces depend on filesystem search"
+            (all fixedImportLocation (listUnitInfo (ue_homeUnitState (hsc_unit_env context))))
           targets <- lift (traverse (\s -> GHC.guessTarget s Nothing Nothing) sources)
           lift (GHC.setTargets targets)
           pure (settings, sources)
@@ -302,6 +306,13 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
       pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners currentMarkers, summary ++ case cache of
         Just {} -> " cpp-cache " ++ show (Map.size hits) ++ "/" ++ show (Map.size keys)
         Nothing -> "")
+
+    -- MkDepend fixes the interface path for packages with one import directory.
+    -- For multiple directories GHC selects the first existing interface. A
+    -- file move can change that path without changing the package database.
+    fixedImportLocation unit = case unitImportDirs unit of
+      [_] -> True
+      _ -> null (unitExposedModules unit) && null (unitHiddenModules unit)
 
     sameExistence new old
       | new == old = Nothing
