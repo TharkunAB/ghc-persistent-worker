@@ -18,7 +18,7 @@ import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Internal (fromForeignPtr)
-import Data.Char (isAscii, isSpace, toLower)
+import Data.Char (isAscii, isDigit, isSpace, toLower)
 import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
@@ -301,8 +301,8 @@ markerExistence :: Set.Set FilePath -> IO (Map.Map FilePath Bool)
 markerExistence paths =
   Map.fromAscList <$> traverse (\path -> (path,) <$> doesFileExist path) (Set.toAscList paths)
 
--- | Collect LINE paths before GHC filters them by existence. Use the exact
--- parser and preprocessed input so that CPP and Unlit can generate markers.
+-- | Collect LINE paths before GHC filters them by existence. Inspect the
+-- preprocessed input so that CPP and Unlit can generate markers.
 collectMarkerPaths ::
   DynFlags -> [(ModuleGraphNode, GHC.ModSummary)] -> IO (Maybe (Map.Map NodeKey (Set.Set FilePath)))
 collectMarkerPaths settings dirty = runMaybeT $ Map.fromList <$> traverse collect dirty
@@ -319,37 +319,60 @@ collectMarkerPaths settings dirty = runMaybeT $ Map.fromList <$> traverse collec
                 | otherwise = Parser.parseModule
           buffer <- MaybeT $ either (const Nothing) Just <$> tryIOError
             (maybe (hGetStringBuffer file) pure (GHC.ms_hspp_buf summary))
-          paths <- if hasMarkerSyntax buffer
-            then do
+          names <- case simpleMarkerNames buffer of
+            Just known -> pure known
+            Nothing -> do
               let location = mkRealSrcLoc (mkFastString file) 1 1
               MaybeT $ pure $ case unP selector (initParserState (initParserOpts flags) buffer location) of
                 PFailed _ -> Nothing
-                POk state _ -> Just $ Set.fromList
-                  [ path
-                  | name <- map unpackFS (srcfiles state)
-                  , not ("<" `isPrefixOf` name)
-                  , let path = normalise name
-                  , path /= normalise file
-                  , Just path /= source
-                  , not (tmp `isPrefixOf` path)
-                  ]
-            else pure Set.empty
+                POk state _ -> Just (map unpackFS (srcfiles state))
+          let paths = Set.fromList
+                [ path
+                | name <- names
+                , not ("<" `isPrefixOf` name)
+                , let path = normalise name
+                , path /= normalise file
+                , Just path /= source
+                , not (tmp `isPrefixOf` path)
+                ]
           pure (mkNodeKey node, paths)
 
--- | Check the opening syntax only. The lexer matches CPP markers at the
--- start of a line and permits whitespace and mixed case in Haskell pragmas.
-hasMarkerSyntax :: StringBuffer -> Bool
-hasMarkerSyntax StringBuffer{buf, cur, len} =
-  BS8.isPrefixOf (BS8.pack "#") contents || BS8.isInfixOf (BS8.pack "\n#") contents || pragma contents
+-- | Return a superset of paths for plain GNU CPP markers. The full parser
+-- handles Haskell LINE pragmas and every other beginning-of-line hash.
+simpleMarkerNames :: StringBuffer -> Maybe [FilePath]
+simpleMarkerNames StringBuffer{buf, cur, len}
+  | pragma contents = Nothing
+  | otherwise = markers contents
   where
     contents = fromForeignPtr buf cur (len - cur)
     pragma bytes = case BS8.breakSubstring (BS8.pack "{-#") bytes of
       (_, rest) | BS8.null rest -> False
       (_, rest) ->
         let body = BS8.drop 3 rest
-            name = BS8.dropWhile isSpace body
-            nonAsciiStart = maybe False (not . isAscii . fst) (BS8.uncons name)
-        in nonAsciiStart || BS8.map toLower (BS8.take 4 name) == BS8.pack "line" || pragma body
+            namePrefix = BS8.take 4 (BS8.dropWhile isSpace body)
+        in BS8.any (not . isAscii) namePrefix || BS8.map toLower namePrefix == BS8.pack "line" || pragma body
+
+    markers bytes = case BS8.uncons bytes of
+      Just ('#', body) -> do
+        let (line, rest) = BS8.break (== '\n') body
+        name <- gnuName line
+        (name :) <$> markers (BS8.drop 1 rest)
+      _ -> case BS8.breakSubstring (BS8.pack "\n#") bytes of
+        (_, rest) | BS8.null rest -> Just []
+        (_, rest) -> markers (BS8.drop 1 rest)
+
+    gnuName line = do
+      (' ', number) <- BS8.uncons line
+      let (digits, filename) = BS8.span isDigit number
+      guard (not (BS8.null digits))
+      (' ', quoted) <- BS8.uncons filename
+      ('"', body) <- BS8.uncons quoted
+      let (name, suffix) = BS8.break (== '"') body
+      guard (BS8.all (\c -> c >= ' ' && c <= '~' && c /= '\\') name)
+      ('"', trailing) <- BS8.uncons suffix
+      guard (BS8.null trailing || BS8.isPrefixOf (BS8.pack " ") trailing)
+      guard (all (\flag -> BS8.length flag == 1 && BS8.head flag `elem` ['1' .. '4']) (BS8.words trailing))
+      pure (BS8.unpack name)
 
 -- | Get CPP inputs, using rendered rows when they have an unambiguous format.
 collectHeaders ::
