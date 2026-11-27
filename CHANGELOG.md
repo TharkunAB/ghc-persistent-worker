@@ -2,6 +2,12 @@
 
 ## 2026-11-27
 
+- Activate `c33551f` for both local GHC 10 development workers. On the
+  956-module dependency scan, a fresh daemon reused 848 parses from disk.
+  Stage0 took 6.15 s versus 9.98 s stock (1.62×). Stage1 took 11.68 s
+  versus 25.65 s stock (2.20×). Each versioned release contains its
+  measurements and checks for creating and removing a marker target.
+
 - Use GHC's parser for noncanonical UTF-8 before caching dependency
   information. A file named by an encoded line marker now appears in the
   Makefile when it is created after a previous scan.
