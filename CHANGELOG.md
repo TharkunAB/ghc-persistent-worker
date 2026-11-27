@@ -2,6 +2,16 @@
 
 ## 2026-11-27
 
+- Clear request environment values that are absent in the next single-file
+  compile. Template Haskell now distinguishes unset, empty and present
+  values across a daemon lifetime. Compilation daemons use a fingerprint
+  of inherited settings. Known per-job values can change on the same
+  daemon after concurrent requests finish.
+
+- Accept Hadrian's joined package flags for worker scans and compilation.
+  Track the global database reported by the target compiler. At Stage0
+  this can differ from the database under the worker build libdir.
+
 - Select a fresh compilation daemon when the package registration, database
   order, active user database root or XDG data home changes. This prevents
   a hidden or removed package from remaining visible across requests.

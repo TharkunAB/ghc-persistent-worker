@@ -18,6 +18,8 @@ import CliWorker.Socket (
   closeSocketFd,
   connectUnixMaybe,
   ignoreSigPipe,
+  isCompileEnvKey,
+  isRelevantEnvKey,
   recvResponse,
   retryWithRealGhc,
   sendRequest,
@@ -227,6 +229,8 @@ runShim = do
     Right d -> pure d
 
   fullEnv <- getEnvironment
+  when (not isScan && lookup "GHCRTS" fullEnv /= Nothing) $
+    execRealGhc realGhc rawArgs
   let (dbOps, userDb, packageEnvironment) = packageInputs daemonArgs
       selectedEnv = case packageEnvironment of
         Just selected -> Just selected
@@ -276,7 +280,8 @@ runShim = do
               ( fingerprintString
                   (show (baseKey, cwd, sort (filter (scanEnvironmentKey . fst) fullEnv), packageDbs, daemonRtsArgs))
               )
-        | otherwise = baseKey
+        | otherwise =
+            show (fingerprintString (show (baseKey, sort (filter (compileInheritedEnvKey . fst) fullEnv))))
       sockPath = sockDir </> (sockKey ++ ".sock")
 
   idleTimeout <- lookupNonEmptyEnv "GHC_WORKER_IDLE_TIMEOUT" "900"
@@ -300,12 +305,14 @@ runShim = do
       | otherwise ->
           execRealGhc realGhc rawArgs
 
-  let relevantEnv = filter (isRelevantEnvKey . fst) fullEnv
+  let requestEnv
+        | isScan = filter (isRelevantEnvKey . fst) fullEnv
+        | otherwise = sort (filter (isCompileEnvKey . fst) fullEnv)
       req =
         CompileRequest
           { reqCwd = cwd
           , reqArgs = daemonArgs
-          , reqEnv = relevantEnv
+          , reqEnv = requestEnv
           }
 
   eResp <-
@@ -918,32 +925,13 @@ scanEnvironmentKey key =
                 , "GHC_WORKER_DEPS_ONLY"
                 ]
 
-isRelevantEnvKey :: String -> Bool
-isRelevantEnvKey key =
-  Set.member key exactEnvKeys
-    || "LC_" `isPrefixOf` key
-    || "GHC_" `isPrefixOf` key
-
-exactEnvKeys :: Set String
-exactEnvKeys =
-  Set.fromList
-    [ "PATH"
-    , "TMPDIR"
-    , "TEMP"
-    , "TMP"
-    , "HOME"
-    , "LANG"
-    , "TERM"
-    , "TZ"
-    , "C_INCLUDE_PATH"
-    , "CPLUS_INCLUDE_PATH"
-    , "LIBRARY_PATH"
-    , "LD_LIBRARY_PATH"
-    , "CPATH"
-    , "CC"
-    , "CXX"
-    , "NO_COLOR"
-    ]
+-- | The loader and locale can consume these values before the daemon accepts
+-- requests. Keep them stable for the lifetime of a compile daemon.
+compileInheritedEnvKey :: String -> Bool
+compileInheritedEnvKey key =
+  not (isCompileEnvKey key)
+    || any (`isPrefixOf` key) ["LD_", "DYLD_", "LC_"]
+    || key `elem` ["LANG", "LANGUAGE", "LOCPATH", "GHC_CHARENC"]
 
 -- | Collect package DB operations in order and recognize explicit environment selection.
 packageInputs :: [String] -> ([String], Bool, Maybe String)

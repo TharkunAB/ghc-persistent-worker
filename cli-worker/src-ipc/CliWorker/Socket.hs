@@ -10,6 +10,8 @@ module CliWorker.Socket (
   CompileRequest (..),
   CompileResponse (..),
   retryWithRealGhc,
+  isCompileEnvKey,
+  isRelevantEnvKey,
   ignoreSigPipe,
   withUnixListener,
   acceptClient,
@@ -41,6 +43,9 @@ import Data.ByteString.Internal qualified as BSI
 import Data.ByteString.Unsafe qualified as BSU
 import Data.Char (ord)
 import Data.Int (Int32)
+import Data.List (isPrefixOf)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Word (Word16, Word32, Word8)
 import Foreign.C.Error (
   eINTR,
@@ -443,6 +448,47 @@ splitEnvEntry entry =
   case break (== '=') entry of
     (k, '=' : v) -> (k, v)
     (k, _) -> (k, "")
+
+isRelevantEnvKey :: String -> Bool
+isRelevantEnvKey key =
+  Set.member key exactEnvKeys
+    || "LC_" `isPrefixOf` key
+    || "GHC_" `isPrefixOf` key
+
+exactEnvKeys :: Set String
+exactEnvKeys =
+  Set.fromList
+    [ "PATH"
+    , "TMPDIR"
+    , "TEMP"
+    , "TMP"
+    , "HOME"
+    , "LANG"
+    , "TERM"
+    , "TZ"
+    , "C_INCLUDE_PATH"
+    , "CPLUS_INCLUDE_PATH"
+    , "LIBRARY_PATH"
+    , "LD_LIBRARY_PATH"
+    , "CPATH"
+    , "CC"
+    , "CXX"
+    , "NO_COLOR"
+    ]
+
+-- | Queue metadata changes between jobs without changing the daemon identity.
+isCompileEnvKey :: String -> Bool
+isCompileEnvKey key =
+  isRelevantEnvKey key
+    || key
+      `elem` [ "PUEUE_TASK_ID"
+             , "CAPPED_UNIT"
+             , "INVOCATION_ID"
+             , "SYSTEMD_EXEC_PID"
+             , "HEAVY_PEAKS"
+             , "SHLVL"
+             , "CODEX_TOOL_CALL_ID"
+             ]
 
 -- | Write one framed 'CompileRequest' to a connected daemon socket.
 sendRequest :: SocketFd -> CompileRequest -> IO ()

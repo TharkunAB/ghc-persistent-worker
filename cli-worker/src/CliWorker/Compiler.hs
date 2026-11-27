@@ -18,6 +18,7 @@ import CliWorker.DependencyScan (DependencyScanner, newDependencyScanner, scanDe
 import CliWorker.Socket (
   CompileRequest (..),
   CompileResponse (..),
+  isCompileEnvKey,
   retryWithRealGhc,
   withCaptureHandles,
  )
@@ -114,9 +115,10 @@ import GHC.Utils.Outputable (
  )
 import GHC.Utils.TmpFs (TmpFs, cleanTempDirs, cleanTempFiles, initTmpFs)
 import System.Directory (setCurrentDirectory)
-import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.Environment (getEnvironment, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.IO (Handle, hFlush, hPutStr, hPutStrLn)
+import System.Posix.Env qualified as PosixEnv
 
 {- Note [One-shot interface state]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -143,6 +145,11 @@ thread-safe if another OS thread calls 'getenv' concurrently.
   it waits in FIFO order until active requests finish ('cgActive == 0'), applies the
   new 'cwd' and environment variables while no other compilation thread is active,
   and then starts a new cohort.
+- Template Haskell can read any compile environment variable. The socket
+  identifies inherited keys that the shim does not send. Update forwarded
+  keys at each context switch and remove any absent keys, including keys
+  inherited when the daemon started. Scan requests retain the previous
+  context handling.
 -}
 
 {- Note [Monotonic Uniques and Persistent NameCache]
@@ -248,20 +255,31 @@ newWorkerState mbTopDir = do
       , wsGate
       }
 
-applyProcessContext :: Map String (Maybe String) -> ProcessContext -> IO ()
-applyProcessContext initialDefaults ProcessContext {pcCwd, pcEnv} = do
+applyProcessContext :: Map String (Maybe String) -> Bool -> ProcessContext -> IO ()
+applyProcessContext initialDefaults isScan ProcessContext {pcCwd, pcEnv} = do
   setCurrentDirectory pcCwd
   let reqMap = Map.fromList pcEnv
-  forM_ (Map.toList initialDefaults) \(k, mbDefault) ->
-    case Map.lookup k reqMap of
-      Just val -> setEnv k val
-      Nothing -> maybe (unsetEnv k) (setEnv k) mbDefault
-  forM_ pcEnv \(k, v) ->
-    unless (Map.member k initialDefaults) do
-      setEnv k v
+  if isScan
+    then do
+      forM_ (Map.toList initialDefaults) \(k, mbDefault) ->
+        case Map.lookup k reqMap of
+          Just val -> setEnv k val
+          Nothing -> maybe (unsetEnv k) (setEnv k) mbDefault
+      forM_ pcEnv \(k, v) ->
+        unless (Map.member k initialDefaults) do
+          setEnv k v
+    else do
+      current <- Map.fromList <$> getEnvironment
+      forM_ (filter isCompileEnvKey (Map.keys (Map.difference current reqMap))) unsetEnv
+      forM_ (Map.toList (Map.differenceWith changed reqMap current)) \(k, v) ->
+        PosixEnv.setEnv k v True
+  where
+    changed new old
+      | old == new = Nothing
+      | otherwise = Just new
 
-withCohortGate :: WorkerState -> ProcessContext -> Bool -> IO a -> IO a
-withCohortGate ws ctx wantExclusive action =
+withCohortGate :: WorkerState -> ProcessContext -> Bool -> Bool -> IO a -> IO a
+withCohortGate ws ctx isScan wantExclusive action =
   bracket_ acquire release action
   where
     CohortGate {cgActive, cgWaiting, cgCurrentCtx, cgExclusive, cgSwitchLock} = ws.wsGate
@@ -300,7 +318,7 @@ withCohortGate ws ctx wantExclusive action =
                 atomically do
                   active <- readTVar cgActive
                   when (active > 0) retry
-                applyProcessContext ws.wsInitialEnv ctx
+                applyProcessContext ws.wsInitialEnv isScan ctx
                 atomically do
                   writeTVar cgCurrentCtx (Just ctx)
                   writeTVar cgExclusive wantExclusive
@@ -470,7 +488,7 @@ compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
   let ctx = ProcessContext {pcCwd = reqCwd, pcEnv = reqEnv}
       isScan = take 1 reqArgs == ["-M"]
       wantExcl = isScan || needsExclusiveGate reqArgs
-  withCohortGate ws ctx wantExcl do
+  withCohortGate ws ctx isScan wantExcl do
     (exitCode, respStdout, respStderr) <- withCaptureHandles \outH errH -> do
       rawLogger <- initLogger
       -- See Note [Per-Request Logger Without makeThreadSafe].
