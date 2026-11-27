@@ -87,6 +87,10 @@ Decoded objects also use heap space.
 `build.sh` detects the hook in the target GHC API package and records
 `iface_cache_hook=yes` or `no` in the build metadata. When building
 with Cabal against a compiler that has the hook, pass `-fiface-cache-hook`.
+For a GHC 10.1 snapshot that exports `MkDependOutput` from
+`GHC.Driver.DynFlags`, also select `-fmkdepend-output` when using Cabal.
+The direct build script detects both APIs independently. Dependency scans
+that request JSON or a stream run the ordinary compiler.
 
 ## Build
 

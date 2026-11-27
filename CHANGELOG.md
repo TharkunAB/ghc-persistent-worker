@@ -2,6 +2,16 @@
 
 ## 2026-11-27
 
+- Keep the decoded-interface cache opt-in. On the linked GHC rebuild one
+  edit fell from 29.45 s to 25.63 s and the reverse edit rose from 24.74 s
+  to 26.89 s. The cache added 199 MiB of proportional memory across three
+  warm daemons. In five batches of checks on five unchanged optimized GHC
+  modules, the median fell from 38.89 ms to 30.33 ms with the cache.
+  An edited module still ran the stock compiler once.
+- Support GHC snapshots with different dependency output APIs. Cache file
+  output when GHC selects a Makefile. Delegate JSON and stream output to
+  the compiler.
+
 - Find the in-tree compiler's settings and bootstrap API in its own stage
   when GHC reports a target library directory in the next stage.
 
