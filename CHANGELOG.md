@@ -2,6 +2,11 @@
 
 ## 2026-11-27
 
+- Support the exact RTS block `+RTS -O64M -A64m -RTS` for check-only
+  compilation. The tuned checks use a separate resident daemon. When a
+  source needs compilation, the shim passes the original command and its
+  RTS block to GHC.
+
 - Retain the `-M` dependency graph when GHC disables both the installed
   global and user package databases and the installed global cache changes.
   The worker keeps checking explicitly selected database paths, including

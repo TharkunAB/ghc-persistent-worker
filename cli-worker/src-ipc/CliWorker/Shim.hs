@@ -187,14 +187,20 @@ stage0StaticBuild = False
 data WorkerMode = NoMode | SingleCompile | Dependencies
   deriving stock (Eq)
 
--- | Accept the default RTS or Hadrian's old-generation heap setting.
-workerRtsArgs :: [String] -> Maybe [String]
-workerRtsArgs args = case dropWhile (not . isRtsMarker) args of
+-- | Accept the RTS settings supported for this worker mode.
+workerRtsArgs :: ClassifiedArgs -> [String] -> Maybe [String]
+workerRtsArgs mode args = case block of
   [] -> Just []
   "+RTS" : "-O64M" : "-RTS" : rest
     | not (any isRtsMarker rest) -> Just ["+RTS", "-O64M", "-RTS"]
+  "+RTS" : "-O64M" : "-A64m" : "-RTS" : rest
+    | InterceptSingleCompile {} <- mode
+    , "--" `notElem` before
+    , not (any isRtsMarker rest) ->
+        Just ["+RTS", "-O64M", "-A64m", "-RTS"]
   _ -> Nothing
   where
+    (before, block) = break isRtsMarker args
     isRtsMarker arg = arg == "+RTS" || arg == "-RTS" || arg == "--RTS"
 
 -- | Entry point for the @ghc-shim@ executable.
@@ -221,9 +227,9 @@ runShim = do
         InterceptSingleCompile {} | not checkOnly -> pure (mode, [])
         _ -> do
           rtsEnv <- lookupEnv "GHCRTS"
-          case workerRtsArgs rawArgs of
+          case workerRtsArgs mode rawArgs of
             Just rtsArgs
-              | workerRtsArgs args == Just rtsArgs
+              | workerRtsArgs mode args == Just rtsArgs
               , maybe True null rtsEnv ->
                   pure (mode, rtsArgs)
             _ -> execRealGhc realGhc rawArgs
