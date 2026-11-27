@@ -2,6 +2,9 @@
 
 ## 2026-11-27
 
+- Find the in-tree compiler's settings and bootstrap API in its own stage
+  when GHC reports a target library directory in the next stage.
+
 - Add opt-in reuse of decoded interfaces in check-only requests with the
   GHC interface read hook. Each lookup compares the complete file contents.
   A changed interface goes through the ordinary decoder.

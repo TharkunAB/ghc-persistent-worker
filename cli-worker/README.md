@@ -113,6 +113,9 @@ GHC_WORKER_STAGE0_BOOTSTRAP=/path/to/ghc-9.14.1 \
 
 The release metadata records the daemon build compiler, archive path, and
 archive SHA-256 digest. The wrapper targets the supplied Stage0 compiler.
+For a Hadrian stage executable, the worker uses the directory that contains
+that stage's settings. The `compiler_libdir` field records the target library
+directory reported by GHC. These directories can belong to different stages.
 Leave the variable unset to use the standard dynamic build.
 
 ## Local releases

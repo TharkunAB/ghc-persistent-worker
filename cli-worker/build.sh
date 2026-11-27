@@ -18,6 +18,12 @@ BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ghc-cli-worker-build.XXXXXX")
 trap 'rm -rf "$BUILD_TMP"' EXIT
 
 LIBDIR=$("$REAL_GHC" --print-libdir)
+TOPDIR=$LIBDIR
+# Hadrian can put the target libraries in the next stage. The executable
+# still reads its settings from the lib directory in its own stage.
+if [[ $REAL_GHC == */stage[0-3]/bin/ghc && -f ${REAL_GHC%/bin/ghc}/lib/settings ]]; then
+  TOPDIR=${REAL_GHC%/bin/ghc}/lib
+fi
 GLOBAL_PACKAGE_DB=$("$REAL_GHC" --print-global-package-db 2>/dev/null) || GLOBAL_PACKAGE_DB=
 if [[ $GLOBAL_PACKAGE_DB != /* || $GLOBAL_PACKAGE_DB == *$'\n'* ]]; then
   GLOBAL_PACKAGE_DB=
@@ -45,7 +51,7 @@ if [[ -n ${GHC_WORKER_STAGE0_BOOTSTRAP:-} ]]; then
   fi
   DAEMON_GHC=$(realpath "$GHC_WORKER_STAGE0_BOOTSTRAP")
   DAEMON_MODE=stage0-static
-  PACKAGE_DB=$(realpath "$LIBDIR/package.conf.d")
+  PACKAGE_DB=$(realpath "$TOPDIR/package.conf.d")
   BOOT_PKG="$(dirname "$DAEMON_GHC")/ghc-pkg"
   "$REAL_GHC" +RTS --info -RTS > "$BUILD_TMP/target-rts-info"
   if ! python3 - "$BUILD_TMP/target-rts-info" "$("$DAEMON_GHC" --numeric-version)" <<'PYRTS'
@@ -209,18 +215,19 @@ install_atomic "$BUILD_TMP/ghc-worker-daemon" "$OUT_DIR/ghc-worker-daemon"
 
 write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc.daemon"
-write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc.libdir"
+write_cfg_atomic "$TOPDIR" "$OUT_DIR/ghc.libdir"
 write_cfg_atomic "$PKG_SUBDIR" "$OUT_DIR/ghc.pkg-subdir"
 write_cfg_atomic "$GLOBAL_PACKAGE_DB" "$OUT_DIR/ghc.global-package-db"
 
 write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc-shim.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc-shim.daemon"
-write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc-shim.libdir"
+write_cfg_atomic "$TOPDIR" "$OUT_DIR/ghc-shim.libdir"
 write_cfg_atomic "$PKG_SUBDIR" "$OUT_DIR/ghc-shim.pkg-subdir"
 write_cfg_atomic "$GLOBAL_PACKAGE_DB" "$OUT_DIR/ghc-shim.global-package-db"
 
 {
   printf 'daemon_build_mode=%s\n' "$DAEMON_MODE"
+  printf 'compiler_libdir=%s\n' "$LIBDIR"
   printf 'iface_cache_hook=%s\n' "$iface_cache_hook"
   printf 'daemon_build_compiler=%s\n' "$DAEMON_GHC"
   printf 'daemon_build_compiler_version=%s\n' "$("$DAEMON_GHC" --numeric-version)"
@@ -241,4 +248,4 @@ for tool in ghc-pkg hsc2hs hpc hp2ps haddock runghc runhaskell unlit; do
   fi
 done
 
-echo "[build.sh] Ready: $OUT_DIR/ghc (real_ghc=$REAL_GHC, libdir=$LIBDIR)"
+echo "[build.sh] Ready: $OUT_DIR/ghc (real_ghc=$REAL_GHC, topdir=$TOPDIR)"
