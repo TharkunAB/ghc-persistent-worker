@@ -2,6 +2,17 @@
 
 ## 2026-11-27
 
+- Qualify the private CPP dependency cache against the installed Stage0
+  GHC 10.1.20261127 CLI (`cafe7121a8e6`). On the exact 943-module scan,
+  four alternating fresh-daemon pairs took medians of 4.793 s with the
+  existing disk cache and 3.466 s with CPP dependency reuse added. Both
+  reused 835 empty certificates. The opt-in reused all 104 CPP records.
+  Makefiles, backups and diagnostics matched stock. Ordinary GHC took
+  7.582 s in one control. A separate ordinary-toolchain worker build
+  passed dependency, compile-check and fallback smoke with the new
+  capability omitted. The shared selector stays on `2baf1e8` while the
+  private GHC API overlay awaits release packaging and qualification.
+
 - Qualify a private positive CPP dependency cache with a native GHC
   API overlay. On the exact 943-module dependency command, four fresh
   daemon pairs reduced the median from 5.258 s to 4.050 s with the
