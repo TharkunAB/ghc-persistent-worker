@@ -2,6 +2,12 @@
 
 ## 2026-11-27
 
+- Opt in with `GHC_WORKER_CPP_CACHE=/absolute/path` to retain empty
+  CPP dependency results across daemon restarts. Use a private cache file
+  for an immutable worker release and its matching GHC libraries. GHC still
+  discovers modules and resolves imports during a fresh scan. The cache
+  skips parsing only for certified marker-free buffers.
+
 - Track whether files named by source line markers exist. Creating or removing
   such a file refreshes its dependency rows even if the Haskell source and
   its CPP includes have not changed.

@@ -12,19 +12,20 @@ import GHC.Utils.Logger (Logger)
 #if __GLASGOW_HASKELL__ == 1001
 import CliWorker.DependencyInputs (DependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, refreshDependencyInputs)
 import Control.Exception (bracket, finally)
-import Control.Monad (guard, when)
+import Control.Monad (guard, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Internal (fromForeignPtr)
-import Data.Char (isAscii, isDigit, isSpace, toLower)
+import Data.Char (isAscii, isDigit, isHexDigit, isSpace, toLower)
 import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC qualified
+import GHC.Data.EnumSet qualified as EnumSet
 import GHC.Data.FastString (mkFastString, unpackFS)
 import GHC.Data.Graph.Directed (SCC (..))
 import GHC.Data.Maybe (MaybeErr (..))
@@ -35,10 +36,11 @@ import GHC.Driver.Env (HscEnv (..), hsc_known_home_modules, hsc_mod_graph, setMo
 import GHC.Driver.Flags (GeneralFlag (Opt_KeepTmpFiles))
 import GHC.Driver.MakeFile (doMkDependModuleGraph)
 import GHC.Driver.Monad (Session (Session), reflectGhc)
+import GHC.Driver.Plugins (Plugins (..))
 import GHC.Driver.Session (DynFlags (..), GhcMode (MkDepend), gopt, xopt)
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Parser qualified as Parser
-import GHC.Parser.Lexer (P (unP), PState (srcfiles), ParseResult (..), initParserState)
+import GHC.Parser.Lexer (P (unP), PState (srcfiles), ParseResult (..), ParserOpts (..), initParserState)
 import GHC.Types.Error (MessageClass (MCDiagnostic, MCInfo), Severity (..), isEmptyMessages)
 import GHC.Types.SourceFile (HscSource (HsigFile))
 import GHC.Types.SrcLoc (mkRealSrcLoc, noLoc, noSrcSpan, srcSpanFileName_maybe, unLoc)
@@ -54,19 +56,20 @@ import GHC.Unit.Module.Graph (
   mkNodeKey,
  )
 import GHC.Unit.Module.ModSummary (msHiFilePath, msHsFilePath, msObjFilePath)
-import GHC.Utils.Fingerprint (Fingerprint, fingerprint0)
+import GHC.Utils.Error (DiagOpts (..))
+import GHC.Utils.Fingerprint (Fingerprint, fingerprint0, fingerprintByteString, fingerprintString, getFileHash)
 import GHC.Utils.Logger (initLogger, logFlags, pushLogHook, putLogMsg, setLogFlags)
 import GHC.Utils.Misc (Direction (Forwards), escapeSpaces, reslash)
 import GHC.Utils.Outputable (text)
 import GHC.Utils.TmpFs (TempDir (..), cleanTempDirs, cleanTempFiles, initTmpFs, withSystemTempDirectory)
 import System.Directory (copyFile, doesFileExist, getCurrentDirectory, removeFile, renameFile)
-import System.Environment (lookupEnv)
-import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
+import System.Environment (getExecutablePath, lookupEnv)
+import System.IO (IOMode (ReadMode), hClose, openBinaryTempFile, openBinaryTempFileWithDefaultPermissions, withBinaryFile)
 import System.IO.Error (tryIOError)
-import System.FilePath (makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
+import System.FilePath (isAbsolute, makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
 
 -- | Prepared scans in order of use. See Note [Retaining a large dependency graph].
-data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef [Prepared])
+data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef [Prepared]) (IORef (Maybe Fingerprint))
 
 data Prepared = Prepared
   { preparedArgs :: [String]
@@ -90,11 +93,11 @@ data CachedRows = CachedRows
 
 -- | Construct an empty scanner. The caller serializes access and sets cwd and environment.
 newDependencyScanner :: Maybe FilePath -> IO DependencyScanner
-newDependencyScanner libdir = DependencyScanner libdir <$> newIORef []
+newDependencyScanner libdir = DependencyScanner libdir <$> newIORef [] <*> newIORef Nothing
 
 -- | Scan one expanded @-M@ argument vector. A miss delegates to a regular GHC process.
 scanDependencies :: DependencyScanner -> Logger -> [String] -> IO (Maybe String)
-scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) = runMaybeT do
+scanDependencies (DependencyScanner libdir state executableHash) logger args@("-M" : options) = runMaybeT do
   guard (not (any ("-ddump" `isPrefixOf`) options))
   guard ("-fdiagnostics-as-json" `notElem` options)
   previous <- liftIO (readIORef state)
@@ -206,11 +209,13 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
             prior <- Map.lookup (mkNodeKey node) oldRows
             prior <$ guard (matches node ms prior)
           dirty = [ (node, ms) | (node, ms) <- nodes, Nothing <- [reuse node ms] ]
-          fragment = mkModuleGraph (map fst dirty)
-          fragmentOrder = [ (mkNodeKey node, start)
-                          | AcyclicSCC node <- GHC.topSortModuleGraph False fragment Nothing
-                          , Just start <- [Map.lookup (mkNodeKey node) starts] ]
-      guard (length fragmentOrder == length dirty)
+          render flags requested = do
+            let fragment = mkModuleGraph (map fst requested)
+                order = [ (mkNodeKey node, start)
+                        | AcyclicSCC node <- GHC.topSortModuleGraph False fragment Nothing
+                        , Just start <- [Map.lookup (mkNodeKey node) starts] ]
+            guard (length order == length requested)
+            if null requested then pure Map.empty else lift (renderRows flags fragment order)
       analysisDiagnostics <- liftIO (readIORef diagnostics)
       owners <- require "bypass: unsupported diagnostic" (traverse fst analysisDiagnostics)
       let warningOwners = Set.fromList (map (sourceKey root) owners)
@@ -219,10 +224,28 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
       liftIO (writeIORef diagnostics [])
       markerPaths <- liftIO (collectMarkerPaths settings dirty) >>= require "bypass: line markers unavailable"
       newMarkers <- liftIO (markerExistence (Set.unions (Map.elems markerPaths)))
-      newRows <- if null dirty then pure Map.empty else lift (renderRows settings fragment fragmentOrder)
+      cache <- liftIO $ if depIncludeCppDeps settings && not (null dirty)
+        then openCppCache executableHash root libdir args
+        else pure Nothing
+      let keys = case cache of
+            Just (_, salt, _) -> Map.fromList
+              [(mkNodeKey node, key) | (node, ms) <- dirty
+              , sourceKey root (msHsFilePath ms) `Set.notMember` warningOwners
+              , Just key <- [emptyCppKey context salt ms]]
+            Nothing -> Map.empty
+          hits = case cache of
+            Just (_, _, entries) -> Map.filter (`Set.member` entries) keys
+            Nothing -> Map.empty
+          cachedNodes = filter ((`Map.member` hits) . mkNodeKey . fst) dirty
+          freshNodes = filter ((`Map.notMember` hits) . mkNodeKey . fst) dirty
+      cachedRows <- render settings{depIncludeCppDeps = False} cachedNodes
+      freshRows <- render settings freshNodes
+      let newRows = Map.union cachedRows freshRows
       check "bypass: diagnostic from Makefile emitter" =<< liftIO (null <$> readIORef diagnostics)
-      headers <- lift (collectHeaders settings newRows dirty)
-      let newHeaders = Map.fromList headers
+      headers <- lift (collectHeaders settings freshRows freshNodes)
+      let newHeaders = Map.union (Map.fromList headers) (Map.map (const []) hits)
+          certified = Set.fromList
+            [ key | (node, []) <- headers, Just key <- [Map.lookup node keys] ]
       rows <- MaybeT $ pure $ traverse (\(node, ms) -> do
         let key = mkNodeKey node
         cached <- case reuse node ms of
@@ -250,11 +273,17 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
       liftIO $ do
         installRows (depMakefile settings) (concatMap (rowBytes . snd) rows)
         mapM_ snd (reverse analysisDiagnostics)
+        case cache of
+          Just (path, _, entries) | not (certified `Set.isSubsetOf` entries) ->
+            writeCppCache path (certified `Set.union` entries)
+          _ -> pure ()
       let summary = case (reusable, length dirty) of
             (True, 0) -> "hit " ++ show (length nodes)
             (True, n) -> "partial " ++ show n ++ "/" ++ show (length nodes)
             _ -> "full " ++ show (length nodes)
-      pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners currentMarkers, summary)
+      pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners currentMarkers, summary ++ case cache of
+        Just {} -> " cpp-cache " ++ show (Map.size hits) ++ "/" ++ show (Map.size keys)
+        Nothing -> "")
 
     sameExistence new old
       | new == old = Nothing
@@ -389,6 +418,95 @@ simpleMarkerNames StringBuffer{buf, cur, len}
       guard (BS8.null trailing || BS8.isPrefixOf (BS8.pack " ") trailing)
       guard (all (\flag -> BS8.length flag == 1 && BS8.head flag `elem` ['1' .. '4']) (BS8.words trailing))
       pure (BS8.unpack name)
+
+{- Note [Durable empty CPP certificates]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The Makefile emitter parses modules to collect extra source files. A
+certificate records a successful parse with no diagnostics and no extra
+source files. On a hit, GHC still discovers modules and resolves imports.
+Turning off the CPP dependency step for that module emits the same rows.
+Only ordinary marker-free and plugin-free modules can get certificates.
+Use a private cache with an immutable worker and matching GHC libraries.
+-}
+
+-- | Load certificates for this worker, working directory and argument vector.
+openCppCache ::
+  IORef (Maybe Fingerprint) -> FilePath -> Maybe FilePath -> [String] ->
+  IO (Maybe (FilePath, Fingerprint, Set.Set BS.ByteString))
+openCppCache executableHash root libdir args = do
+  configured <- lookupEnv "GHC_WORKER_CPP_CACHE"
+  case configured of
+    Just path | isAbsolute path -> do
+      result <- tryIOError do
+        previous <- readIORef executableHash
+        identity <- case previous of
+          Just known -> pure known
+          Nothing -> do
+            digest <- getExecutablePath >>= getFileHash
+            writeIORef executableHash (Just digest)
+            pure digest
+        loaded <- tryIOError (withBinaryFile path ReadMode (`BS.hGet` (cppCacheLimit + 1)))
+        let entries = case loaded of
+              Right bytes | BS.length bytes <= cppCacheLimit
+                , version : rows <- BS8.lines bytes
+                , version == cppCacheVersion
+                , all valid rows -> Set.fromList rows
+              _ -> Set.empty
+        pure (path, fingerprintString (show (identity, root, libdir, args)), entries)
+      pure (either (const Nothing) Just result)
+    _ -> pure Nothing
+  where
+    valid row = BS.length row == 32 && BS8.all isHexDigit row
+
+cppCacheVersion :: BS.ByteString
+cppCacheVersion = BS8.pack "ghc-worker-empty-cpp-v1"
+
+cppCacheLimit :: Int
+cppCacheLimit = 1024 * 1024
+
+-- | Atomically replace the bounded certificate set.
+writeCppCache :: FilePath -> Set.Set BS.ByteString -> IO ()
+writeCppCache path entries = do
+  let bytes = BS8.unlines (cppCacheVersion : Set.toAscList entries)
+  unless (BS.length bytes > cppCacheLimit) do
+    _ <- tryIOError $
+      bracket
+        (openBinaryTempFile (takeDirectory path) ".ghc-worker-cpp.tmp")
+        (\(temp, handle) -> do
+          _ <- tryIOError (hClose handle)
+          _ <- tryIOError (removeFile temp)
+          pure ())
+        (\(temp, handle) -> BS.hPut handle bytes >> hClose handle >> renameFile temp path)
+    pure ()
+
+-- | Identify an ordinary marker-free buffer and its effective parser context.
+emptyCppKey :: HscEnv -> Fingerprint -> GHC.ModSummary -> Maybe BS.ByteString
+emptyCppKey context salt summary = do
+  let flags = GHC.ms_hspp_opts summary
+      path = msHsFilePath summary
+      plugins = hsc_plugins context
+      ParserOpts extensions diagnostic = initParserOpts flags
+      warningFlagsKey = map fromEnum . EnumSet.toList
+  guard (not (xopt LangExt.Cpp flags) && GHC.ms_hspp_file summary == path)
+  guard (".hs" `isSuffixOf` path || ".hs-boot" `isSuffixOf` path)
+  guard (null (pluginModNames flags) && null (externalPluginSpecs flags))
+  guard (null (EnumSet.toList (dumpFlags flags)) && verbosity flags <= 1)
+  guard (null (staticPlugins plugins) && null (externalPlugins plugins) && null (loadedPlugins plugins))
+  case GHC.ms_parsed_mod summary of
+    Just _ -> Nothing
+    Nothing -> pure ()
+  StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
+  let bytes = fromForeignPtr buf cur (len - cur)
+      lower = BS8.map toLower bytes
+  guard (BS8.all isAscii bytes)
+  guard (not (BS8.pack "line" `BS.isInfixOf` lower || BS8.pack "column" `BS.isInfixOf` lower))
+  guard (all (not . BS8.isPrefixOf (BS8.singleton '#') . BS8.dropWhile isSpace) (BS8.lines bytes))
+  pure $ BS8.pack $ show $ fingerprintString $ show
+    ( salt, path, GHC.ms_hs_hash summary, fingerprintByteString bytes, extensions
+    , warningFlagsKey (diag_warning_flags diagnostic)
+    , warningFlagsKey (diag_fatal_warning_flags diagnostic)
+    , diag_warn_is_error diagnostic
+    )
 
 -- | Get CPP inputs, using rendered rows when they have an unambiguous format.
 collectHeaders ::
