@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Restore the shared Stage0 selector against an installed GHC
+  10.1.20261127 pair (Stage0 executable SHA-256 prefix `cafe7121a8e6`).
+  Worker `df96e32` reduced the 943-module import-edit scan from the
+  9.784 s ordinary GHC reference median to a 0.476 s warm median.
+  Six edited and six unchanged worker runs matched ordinary GHC. A
+  tuned single-file warm compile check took 6.1 ms versus 21.6 ms
+  in six alternating pairs. A required compile delegated once and
+  all four outputs matched. The toolchain lives outside `/tmp`.
+
 - Support the exact RTS block `+RTS -O64M -A64m -RTS` for check-only
   compilation. The tuned checks use a separate resident daemon. When a
   source needs compilation, the shim passes the original command and its
