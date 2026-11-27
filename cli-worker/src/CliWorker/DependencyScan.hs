@@ -18,7 +18,7 @@ import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Char (isAscii, isSpace)
-import Data.List (isPrefixOf, isSuffixOf)
+import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -59,8 +59,11 @@ import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
 import System.IO.Error (tryIOError)
 import System.FilePath (makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
 
--- | The latest compatible scan context and dependency rows.
-data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef (Maybe Prepared))
+-- | At most two prepared scans, in most recently used order.
+--
+-- Each entry retains a compiler environment. Keep just enough entries to
+-- reuse alternating scans in one daemon.
+data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef [Prepared])
 
 data Prepared = Prepared
   { preparedArgs :: [String]
@@ -82,7 +85,7 @@ data CachedRows = CachedRows
 
 -- | Construct an empty scanner. The caller serializes access and sets cwd and environment.
 newDependencyScanner :: Maybe FilePath -> IO DependencyScanner
-newDependencyScanner libdir = DependencyScanner libdir <$> newIORef Nothing
+newDependencyScanner libdir = DependencyScanner libdir <$> newIORef []
 
 -- | Scan one expanded @-M@ argument vector. A miss delegates to a regular GHC process.
 scanDependencies :: DependencyScanner -> Logger -> [String] -> IO (Maybe String)
@@ -90,7 +93,9 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
   guard (not (any ("-ddump" `isPrefixOf`) options))
   guard ("-fdiagnostics-as-json" `notElem` options)
   previous <- liftIO (readIORef state)
-  let candidate = previous >>= \p -> p <$ guard (preparedArgs p == args)
+  let matches p = preparedArgs p == args
+      candidate = find matches previous
+      otherScans = filter (not . matches) previous
   env <- liftIO $ maybe (GHC.runGhc libdir GHC.getSession) (pure . preparedEnv) candidate
   tmpfs <- liftIO initTmpFs
   diagnostics <- liftIO (newIORef [])
@@ -106,10 +111,13 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
       scanLogger = pushLogHook recordDiagnostic $
         setLogFlags logger (initLogFlags (hsc_dflags env))
   sess <- liftIO (Session <$> newIORef env{hsc_logger = scanLogger, hsc_tmpfs = tmpfs})
-  liftIO (writeIORef state Nothing)
+  -- A failed attempt discards only the state for its own arguments.
+  liftIO (writeIORef state $! otherScans)
   result <- MaybeT $ reflectGhc (runMaybeT (scan diagnostics candidate)) sess
     `finally` (cleanTempFiles logger tmpfs >> cleanTempDirs logger tmpfs)
-  liftIO (writeIORef state (Just (fst result)))
+  liftIO $ writeIORef state $! case otherScans of
+    latest : _ -> [fst result, latest]
+    [] -> [fst result]
   pure (snd result)
   where
     require reason value = MaybeT $ liftIO do
