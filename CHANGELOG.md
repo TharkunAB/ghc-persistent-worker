@@ -9,3 +9,7 @@
 - Set `GHC_WORKER_TRACE_DEPS=1` to see cache decisions. Set
   `GHC_WORKER_DEPS_ONLY=1` to use the worker for dependency scans and the
   underlying GHC for compilation.
+- Add a two-step local release workflow for the CLI worker. It prepares each
+  release in its own directory and compares `ghc -M` output with stock GHC.
+  On Linux with GHC 10.1, it also checks warm dependency scans and import edits.
+  Promotion switches a stable compiler path and retains previous releases.

@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Prepare an isolated CLI worker release or activate a verified release.
+set -euo pipefail
+
+if [[ $# != 4 || $2 != --build-root || ( $1 != prepare && $1 != promote ) ]]; then
+  echo "Usage: $0 prepare --build-root ROOT REAL_GHC" >&2
+  echo "       $0 promote --build-root ROOT RELEASE" >&2
+  exit 2
+fi
+
+action=$1
+build_root=$3
+input=$4
+script_dir=$(realpath "$(dirname "$0")")
+
+if [[ $action == prepare ]]; then
+  real_ghc=$(realpath "$input")
+  version=$("$real_ghc" --numeric-version)
+  mkdir -p "$build_root/releases"
+  build_root=$(realpath "$build_root")
+  release=$(mktemp -d "$build_root/releases/ghc-$version-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+  # Unix-domain socket paths have a small length limit.
+  smoke=$(mktemp -d /tmp/gw.XXXXXX)
+  trap 'rm -rf -- "$smoke"' EXIT
+
+  "$script_dir/build.sh" "$real_ghc" "$release" >&2
+  printf 'module SmokeDep where\n' > "$smoke/SmokeDep.hs"
+  printf 'module Smoke where\nimport SmokeDep\n' > "$smoke/Smoke.hs"
+  (
+    cd "$smoke"
+    unset GHC_WORKER_REAL_GHC GHC_WORKER_DAEMON GHC_WORKER_LIBDIR
+    unset GHC_WORKER_STRICT GHC_WORKER_DEPS_ONLY GHC_WORKER_TRACE_DEPS
+    unset GHC_ENVIRONMENT GHC_PACKAGE_PATH GHCRTS
+    export GHC_WORKER_SOCKET_DIR="$smoke/socket"
+    export GHC_WORKER_IDLE_TIMEOUT=15
+    scan_flags=(-M -no-user-package-db -package-env - -dep-suffix '' -dep-makefile deps Smoke.hs)
+
+    "$real_ghc" "${scan_flags[@]}" >&2
+    grep -Eq '^Smoke\.o[[:space:]]*: .*SmokeDep\.hi([[:space:]]|$)' deps
+    mv deps stock-dependencies
+
+    worker_scan() {
+      local trace_file=$1
+      if ! "$release/ghc" "${scan_flags[@]}" >&2 2>"$trace_file"; then
+        cat "$trace_file" >&2
+        return 1
+      fi
+    }
+
+    if [[ $(uname -s) == Linux && ( $version == 10.1 || $version == 10.1.* ) ]]; then
+      export GHC_WORKER_TRACE_DEPS=1 GHC_WORKER_STRICT=1
+    fi
+    worker_scan first.trace
+    cmp stock-dependencies deps
+    mv deps initial-dependencies
+
+    if [[ ${GHC_WORKER_TRACE_DEPS:-} == 1 ]]; then
+      check_trace() {
+        local pattern=$1
+        local file=$2
+        if ! grep -Eq "^ghc-worker-deps: ($pattern)([[:space:]]|$)" "$file"; then
+          echo "Expected a dependency scan trace for $pattern in $file" >&2
+          cat "$file" >&2
+          return 1
+        fi
+      }
+
+      check_trace full first.trace
+      worker_scan warm.trace
+      check_trace hit warm.trace
+      cmp initial-dependencies deps
+      rm deps
+
+      printf 'module Smoke where\n' > Smoke.hs
+      "$real_ghc" "${scan_flags[@]}" >&2
+      if cmp -s initial-dependencies deps; then
+        echo "The import edit did not change stock GHC's dependencies" >&2
+        exit 1
+      fi
+      mv deps stock-edited-dependencies
+      worker_scan edit.trace
+      check_trace 'partial|full' edit.trace
+      cmp stock-edited-dependencies deps
+      cp deps "$release/smoke-edited-dependencies"
+      cat first.trace warm.trace edit.trace > "$release/smoke-trace"
+    fi
+
+    cp initial-dependencies "$release/smoke-dependencies"
+  )
+  {
+    printf 'compiler=%s\nversion=%s\n' "$real_ghc" "$version"
+    printf 'libdir=%s\n' "$(cat "$release/ghc.libdir")"
+    printf 'worker_revision=%s\n' "$(git -C "$script_dir" rev-parse HEAD)"
+    if [[ -n $(git -C "$script_dir" status --porcelain --untracked-files=normal) ]]; then
+      printf 'worker_source_modified=yes\n'
+    else
+      printf 'worker_source_modified=no\n'
+    fi
+  } > "$release/metadata"
+  touch "$release/verified"
+  printf '%s\n' "$release"
+  exit
+fi
+
+build_root=$(realpath "$build_root")
+if [[ $input != */* ]]; then
+  input="$build_root/releases/$input"
+fi
+release=$(realpath "$input")
+if [[ $(dirname "$release") != "$build_root/releases" || ! -f $release/verified ||
+      ! -f $release/metadata || ! -s $release/smoke-dependencies ||
+      ! -x $release/ghc || ! -x $release/ghc-worker-daemon ||
+      $(cat "$release/ghc.daemon") != "$release/ghc-worker-daemon" ||
+      ! -x $(cat "$release/ghc.real-ghc") || ! -d $(cat "$release/ghc.libdir") ]]; then
+  echo "Not a verified release under $build_root/releases: $input" >&2
+  exit 1
+fi
+
+# os.replace replaces the symlink itself on Linux and macOS. A unique temporary
+# directory keeps concurrent promotions from renaming each other's links.
+python3 - "$build_root" "$release" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+root, release = map(Path, sys.argv[1:])
+with tempfile.TemporaryDirectory(prefix=".promote-", dir=root) as temporary:
+    link = Path(temporary) / "current"
+    link.symlink_to(release.relative_to(root), target_is_directory=True)
+    os.replace(link, root / "current")
+PY
+printf '%s\n' "$build_root/current/ghc"

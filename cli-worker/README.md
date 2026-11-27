@@ -48,6 +48,34 @@ Build both executables and a ready-to-use toolchain wrapper directory against an
 companion files, and symlinks sibling tools (`ghc-pkg`, `hsc2hs`, `hpc`, `hp2ps`, `haddock`,
 `runghc`, `unlit`).
 
+## Local releases
+
+Use a common build root when building from several worktrees. Prepare a release
+with the real GHC executable, then promote it after any additional checks.
+
+```sh
+build_root=/path/to/ghc-persistent-worker/_build
+release=$(./cli-worker/release.sh prepare --build-root "$build_root" /path/to/ghc)
+./cli-worker/release.sh promote --build-root "$build_root" "$release"
+```
+
+Preparation builds in `$build_root/releases/`, records the compiler version,
+path and libdir, and compares the shim's `ghc -M` output byte for byte with
+stock GHC on two modules. The check uses a private worker socket. On Linux with
+GHC 10.1, preparation also checks for a full scan, a warm cache hit, and
+matching dependency output after an import edit. Other toolchains can pass
+through to stock GHC. An unsuccessful preparation leaves the current release
+in service.
+
+Promotion requires Python 3 and atomically switches `$build_root/current` to the
+verified release. Use `$build_root/current/ghc` as the compiler path in build
+tools. To roll back, promote a previous verified release directory. Concurrent
+promotions each switch the complete link and the last completed switch wins. To
+keep all invocations in a build on the same release during a promotion, point
+that build at the versioned directory. Keep release directories and their
+underlying GHC toolchains at their original paths because the worker
+configuration records absolute paths.
+
 ## Integration
 
 - GHC `.T` testsuite (`runtests.py` or `make`):
