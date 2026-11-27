@@ -2,6 +2,11 @@
 
 ## 2026-11-27
 
+- Reuse a cached module's first Makefile row when GHC resolves the same
+  source and object paths. A change to either path regenerates the row.
+  In eight alternating pairs on a 956-module graph this saved a median
+  97 ms on a warm repeat and 62 ms on a one-module edit.
+
 - Activate `c33551f` for both local GHC 10 development workers. On the
   956-module dependency scan, a fresh daemon reused 848 parses from disk.
   Stage0 took 6.15 s versus 9.98 s stock (1.62×). Stage1 took 11.68 s

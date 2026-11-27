@@ -56,7 +56,7 @@ import GHC.Unit.Module.Graph (
   mkModuleGraph,
   mkNodeKey,
  )
-import GHC.Unit.Module.ModSummary (msHiFilePath, msHsFilePath, msObjFilePath)
+import GHC.Unit.Module.ModSummary (msHiFilePath, msHsFileOsPath, msHsFilePath, msObjFileOsPath, msObjFilePath)
 import GHC.Utils.Error (DiagOpts (..))
 import GHC.Utils.Fingerprint (Fingerprint, fingerprint0, fingerprintByteString, fingerprintString)
 import GHC.Utils.Logger (initLogger, logFlags, pushLogHook, putLogMsg, setLogFlags)
@@ -67,6 +67,7 @@ import System.Directory (copyFile, doesFileExist, getCurrentDirectory, removeFil
 import System.Environment (lookupEnv)
 import System.IO (IOMode (ReadMode), hClose, openBinaryTempFile, openBinaryTempFileWithDefaultPermissions, withBinaryFile)
 import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.OsPath (OsPath)
 import System.Posix.Files (getSymbolicLinkStatus, isRegularFile)
 import System.FilePath (isAbsolute, makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
 
@@ -86,6 +87,7 @@ data Prepared = Prepared
 
 data CachedRows = CachedRows
   { rowHash :: Fingerprint
+  , rowLocation :: (OsPath, OsPath)
   , rowStart :: BS.ByteString
   , rowEdges :: [(NodeKey, Maybe FilePath)]
   , rowHeaders :: [FilePath]
@@ -195,9 +197,15 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
       graph <- lift (GHC.depanal (depExcludeMods settings) True)
       sorted <- require "bypass: dependency cycle or instantiation" (traverse acyclic (GHC.topSortModuleGraph False graph Nothing))
       let nodes = [ (node, summary) | node@(ModuleNode _ (ModuleNodeCompile summary)) <- sorted ]
-          sourceRows = [(mkNodeKey node, firstRow root settings ms) | (node, ms) <- nodes]
-      guard (all (all isAscii . snd) sourceRows)
-      let nodeStarts = [(key, BS8.pack start) | (key, start) <- sourceRows]
+      nodeStarts <- MaybeT $ pure $ traverse (\(node, ms) -> do
+        let key = mkNodeKey node
+        start <- case Map.lookup key oldRows of
+          -- The input check above covers the working directory. A prepared
+          -- scan uses the same flags, including the dependency suffixes.
+          Just prior | rowLocation prior == sourceRowLocation ms -> pure (rowStart prior)
+          _ -> let start = firstRow root settings ms
+               in BS8.pack start <$ guard (all isAscii start)
+        pure (key, start)) nodes
       guard (Set.size (Set.fromList (map snd nodeStarts)) == length nodeStarts)
       let starts = Map.fromList nodeStarts
           locations = Map.fromList [(mkNodeKey node, msHiFilePath ms) | (node, ms) <- nodes]
@@ -254,7 +262,7 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
         let key = mkNodeKey node
         cached <- case reuse node ms of
           Just prior -> Just prior
-          Nothing -> CachedRows (GHC.ms_hs_hash ms) <$> Map.lookup key starts
+          Nothing -> CachedRows (GHC.ms_hs_hash ms) (sourceRowLocation ms) <$> Map.lookup key starts
                        <*> pure (dependencies node) <*> Map.lookup key newHeaders
                        <*> Map.lookup key markerPaths <*> Map.lookup key newRows
         pure (key, cached)) nodes
@@ -603,6 +611,10 @@ renderedHeaders settings ms (source : rest) = do
     simplePath raw = BS8.unpack raw <$ guard (not (BS.null raw) && BS8.all plain raw)
     plain c = isAscii c && not (isSpace c) && c /= '\\'
 renderedHeaders _ _ [] = Nothing
+
+-- | The paths that determine the initial Makefile row.
+sourceRowLocation :: GHC.ModSummary -> (OsPath, OsPath)
+sourceRowLocation ms = (msHsFileOsPath ms, msObjFileOsPath ms)
 
 -- | Match the initial source row emitted by GHC for this module.
 firstRow :: FilePath -> DynFlags -> GHC.ModSummary -> String
