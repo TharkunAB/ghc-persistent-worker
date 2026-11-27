@@ -2,6 +2,14 @@
 
 ## 2026-11-27
 
+- Activate `fa68e89` for the local GHC 10 Stage0 and Stage1 development
+  workers. Set `GHC_WORKER_STAGE0_BOOTSTRAP` during a Stage0 worker build
+  to link the GHC API archive that the target compiler uses. The release
+  metadata records the bootstrap compiler and archive digest. Stage1 keeps
+  its dynamic worker. On the 956-module scan, a prefilled restart took
+  7.77 s versus 10.88 s stock at Stage0, and 14.99 s versus 26.81 s
+  stock at Stage1. Each release includes its own benchmark report.
+
 - Opt in with `GHC_WORKER_CPP_CACHE=/absolute/cache-directory` to retain empty
   CPP dependency results across daemon restarts. Use a private, existing directory
   for an immutable worker release and its matching GHC libraries. GHC still
