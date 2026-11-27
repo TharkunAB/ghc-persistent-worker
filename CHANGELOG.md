@@ -19,3 +19,6 @@
   release in its own directory and compares `ghc -M` output with stock GHC.
   On Linux with GHC 10.1, it also checks warm dependency scans and import edits.
   Promotion switches a stable compiler path and retains previous releases.
+- Record raw stock and candidate dependency-scan timings and a performance
+  report in every new release. Promotion and rollback require and print the
+  selected release's report.

@@ -67,14 +67,26 @@ matching dependency output after an import edit. Other toolchains can pass
 through to stock GHC. An unsuccessful preparation leaves the current release
 in service.
 
-Promotion requires Python 3 and atomically switches `$build_root/current` to the
-verified release. Use `$build_root/current/ghc` as the compiler path in build
-tools. To roll back, promote a previous verified release directory. Concurrent
+Preparation requires Python 3. It writes `PERFORMANCE.md` and `performance.json`
+in the release directory after timing five alternating pairs on the original
+two-module fixture. The report gives the stock compiler and version, median
+latencies, and the scope of the result.
+
+Promotion requires a nonempty `PERFORMANCE.md` for the verified release. It
+atomically switches `$build_root/current`, prints the report to standard error,
+and returns `$build_root/current/ghc` on standard output. To roll back, promote
+a previous verified release directory with its own report. Install any report
+with additional measurements before promoting that release. Concurrent
 promotions each switch the complete link and the last completed switch wins. To
 keep all invocations in a build on the same release during a promotion, point
 that build at the versioned directory. Keep release directories and their
 underlying GHC toolchains at their original paths because the worker
 configuration records absolute paths.
+
+For a native GHC or RTS change, compare against stock GHC at the same revision
+with matching build settings and inputs. Record latency and peak memory for
+both compilers, including any trade-off. The worker fixture times dependency
+scans and does not measure native compilation or memory.
 
 ## Integration
 

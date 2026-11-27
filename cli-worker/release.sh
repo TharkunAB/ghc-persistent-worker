@@ -57,6 +57,9 @@ HS
     cmp stock-dependencies deps
     mv deps initial-dependencies
 
+    python3 "$script_dir/release-timing.py" \
+      "$real_ghc" "$release" "$version" "${scan_flags[@]}"
+
     if [[ ${GHC_WORKER_TRACE_DEPS:-} == 1 ]]; then
       check_trace() {
         local pattern=$1
@@ -128,9 +131,19 @@ import tempfile
 from pathlib import Path
 
 root, release = map(Path, sys.argv[1:])
+report_path = release / "PERFORMANCE.md"
+try:
+    report = report_path.read_text(encoding="utf-8")
+except (OSError, UnicodeError) as exc:
+    sys.exit(f"Cannot read performance report {report_path}: {exc}")
+if not report.strip():
+    sys.exit(f"Empty performance report: {report_path}")
+
 with tempfile.TemporaryDirectory(prefix=".promote-", dir=root) as temporary:
     link = Path(temporary) / "current"
     link.symlink_to(release.relative_to(root), target_is_directory=True)
     os.replace(link, root / "current")
+
+sys.stderr.write(report if report.endswith("\n") else report + "\n")
 PY
 printf '%s\n' "$build_root/current/ghc"
