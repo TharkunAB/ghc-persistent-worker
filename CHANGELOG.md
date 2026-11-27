@@ -2,6 +2,13 @@
 
 ## 2026-11-27
 
+- Validate dependency inputs separately when a Haskell source also serves
+  as a CPP header. If an unchanged file becomes a header, the worker now
+  applies the header pragma check and watches the header itself. Both roles
+  can reuse their own include lists on a later scan. The worker sorts and
+  deduplicates each list when it creates the cached entry and checks the
+  watched files on every input snapshot.
+
 - Activate `aa03a00` for the refreshed GHC 10 Stage0 and Stage1 workers.
   The previous releases had different compiler hashes, so Hadrian used
   ordinary GHC. On the 956-module dependency scan, ordinary GHC took a

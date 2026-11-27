@@ -62,14 +62,14 @@ data DependencyInputs = DependencyInputs
   [String]
   [(FilePath, FileStamp)]
   (Map.Map FilePath (Maybe [(FilePath, FileStamp)]))
-  (Map.Map FilePath FilePlan)
+  (Map.Map (FilePath, Bool) FilePlan)
   deriving stock (Eq)
 
 data FileStamp = Missing | Present POSIXTime DeviceID FileID FileOffset POSIXTime
   deriving stock (Eq)
 
--- | Content-derived candidate paths, retained only for the last scanned files.
--- The candidates themselves are inspected even when the owning file is unchanged.
+-- | Sorted, unique candidate paths for a file in its source or header role.
+-- The candidate files are inspected even when the owning file is unchanged.
 data FilePlan = FilePlan (Maybe FileStamp) (Maybe [FilePath])
   deriving stock (Eq)
 
@@ -163,17 +163,17 @@ refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs 
 
     readOne includeRoots cachedPlans (file, isHeader) = do
       let fullPath = absolute file
+          planKey = (fullPath, isHeader)
       fileStamp <- stamp fullPath
-      plan <- case Map.lookup fullPath cachedPlans of
+      plan <- case Map.lookup planKey cachedPlans of
         Just existing@(FilePlan oldStamp _)
           | fileStamp == oldStamp -> pure (Just existing)
         _ -> readPlan includeRoots fullPath fileStamp isHeader
       case plan of
         Nothing -> pure Nothing
         Just filePlan@(FilePlan _ pathPlan) -> do
-          let watched = if isHeader then (fullPath :) <$> pathPlan else pathPlan
-          paths <- maybe (pure Nothing) stamps watched
-          pure (Just ((file, paths), (fullPath, filePlan)))
+          paths <- maybe (pure Nothing) stampsPrepared pathPlan
+          pure (Just ((file, paths), (planKey, filePlan)))
 
     readPlan includeRoots fullPath fileStamp isHeader = case fileStamp of
       Just original@Present{} -> do
@@ -186,7 +186,8 @@ refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs 
               then pure Nothing
               else do
                 paths <- mapM (resolvePaths includeRoots fullPath) (scanIncludes bytes)
-                pure (Just (FilePlan fileStamp paths))
+                let watched = if isHeader then (fullPath :) <$> paths else paths
+                pure (Just (FilePlan fileStamp (unique <$> watched)))
           Left _ -> pure (Just (FilePlan fileStamp Nothing))
       _ -> pure (Just (FilePlan fileStamp Nothing))
 
@@ -379,8 +380,11 @@ candidatePaths roots local path
   | otherwise = map (</> path) (maybe roots (: roots) local)
 
 stamps :: [FilePath] -> IO (Maybe [(FilePath, FileStamp)])
-stamps paths =
-  fmap sequenceA $ mapM (\path -> fmap (path,) <$> stamp path) (unique paths)
+stamps = stampsPrepared . unique
+
+-- | Inspect each path in a deduplicated, ascending watch list.
+stampsPrepared :: [FilePath] -> IO (Maybe [(FilePath, FileStamp)])
+stampsPrepared = fmap sequenceA . traverse (\path -> fmap (path,) <$> stamp path)
 
 stamp :: FilePath -> IO (Maybe FileStamp)
 stamp path = do
