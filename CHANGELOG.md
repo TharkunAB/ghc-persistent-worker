@@ -2,6 +2,14 @@
 
 ## 2026-11-27
 
+- Verify full-codegen CPP replays on the Stage0 toolchain. A real
+  `GHC.Utils.Misc` edit and revert and two compile orders for three
+  other compiler modules produced matching static and dynamic artifacts
+  with the captured `-fobject-determinism` option. Each compile ran CPP
+  once. The three `GHC.Driver.Session.Lint` compiles without that option
+  produced different object bytes, with matching interfaces. The
+  driver control used one stock compile and two worker compiles.
+
 - Restore the shared Stage0 selector against an installed GHC
   10.1.20261127 pair (Stage0 executable SHA-256 prefix `cafe7121a8e6`).
   Worker `df96e32` reduced the 943-module import-edit scan from the
