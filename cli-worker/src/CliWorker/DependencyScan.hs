@@ -33,6 +33,9 @@ import GHC.Data.Maybe (MaybeErr (..))
 import GHC.Data.StringBuffer (StringBuffer (..), hGetStringBuffer, lexemeToString)
 import GHC.Driver.Config.Logger (initLogFlags)
 import GHC.Driver.Config.Parser (initParserOpts)
+#ifdef GHC_WORKER_MKDEPEND_OUTPUT
+import GHC.Driver.DynFlags (MkDependOutput (..))
+#endif
 import GHC.Driver.Env (HscEnv (..), hsc_known_home_modules, hsc_mod_graph, setModuleGraph)
 import GHC.Driver.Flags (GeneralFlag (Opt_KeepTmpFiles))
 import GHC.Driver.MakeFile (doMkDependModuleGraph)
@@ -163,6 +166,7 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
           lift (GHC.setTargets targets)
           pure (settings, sources)
 
+      makefile <- require "bypass: unsupported dependency output" (dependencyMakefile settings)
       context <- lift GHC.getSession
       root <- liftIO getCurrentDirectory
       packageIncludes <- case preloadUnitsInfo (hsc_unit_env context) of
@@ -283,7 +287,7 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
       scanEnv <- lift GHC.getSession
       neutralLogger <- liftIO initLogger
       liftIO $ do
-        installRows (depMakefile settings) (concatMap (rowBytes . snd) rows)
+        installRows makefile (concatMap (rowBytes . snd) rows)
         mapM_ snd (reverse analysisDiagnostics)
         case cache of
           Just (path, _, entries) | not (certified `Set.isSubsetOf` entries) ->
@@ -625,6 +629,25 @@ firstRow root settings ms =
     (base, extension) = splitExtension (msObjFilePath ms)
     objects = [base <.> (suffix ++ drop 1 extension) | suffix <- depSuffixes settings]
 
+-- | Only file-based Makefile output can use the worker's row cache.
+dependencyMakefile :: DynFlags -> Maybe FilePath
+#ifdef GHC_WORKER_MKDEPEND_OUTPUT
+dependencyMakefile settings = case (depMakefile settings, depJson settings) of
+  (MkDepend_Default path, MkDepend_None) -> Just path
+  (MkDepend_Explicit path, MkDepend_None) -> Just path
+  _ -> Nothing
+#else
+dependencyMakefile = Just . depMakefile
+#endif
+
+-- | Render worker fragments to a private file with the selected GHC API.
+setDependencyMakefile :: FilePath -> DynFlags -> DynFlags
+#ifdef GHC_WORKER_MKDEPEND_OUTPUT
+setDependencyMakefile path settings = settings{depMakefile = MkDepend_Explicit path}
+#else
+setDependencyMakefile path settings = settings{depMakefile = path}
+#endif
+
 -- | Let GHC render only the requested modules into a private Makefile.
 renderRows ::
   DynFlags -> GHC.ModuleGraph -> [(NodeKey, BS.ByteString)] ->
@@ -634,7 +657,7 @@ renderRows settings fragment owners = do
   liftIO $ withSystemTempDirectory "ghc-dependency-rows." $ \dir -> do
     let path = dir </> "fragment.mk"
     sess <- Session <$> newIORef context
-    reflectGhc (doMkDependModuleGraph settings{depMakefile = path} fragment) sess
+    reflectGhc (doMkDependModuleGraph (setDependencyMakefile path settings) fragment) sess
     output <- BS8.lines <$> BS.readFile path
     case output of
       marker : rest | marker == startMarker

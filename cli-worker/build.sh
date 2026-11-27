@@ -138,6 +138,15 @@ HS
     DAEMON_FLAGS+=(-DGHC_WORKER_IFACE_CACHE)
     iface_cache_hook=yes
   fi
+  cat > "$BUILD_TMP/CheckMkDependOutput.hs" <<'HS'
+{-# LANGUAGE NoImplicitPrelude #-}
+module CheckMkDependOutput (MkDependOutput (MkDepend_None)) where
+import GHC.Driver.DynFlags (MkDependOutput (MkDepend_None))
+HS
+  if "$DAEMON_GHC" "${DAEMON_FLAGS[@]}" -fno-code -v0 "$BUILD_TMP/CheckMkDependOutput.hs" \
+      > "$BUILD_TMP/check-mkdepend-output.log" 2>&1; then
+    DAEMON_FLAGS+=(-DGHC_WORKER_MKDEPEND_OUTPUT)
+  fi
 fi
 "$DAEMON_GHC" \
   --make \

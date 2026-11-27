@@ -15,6 +15,11 @@ flag iface-cache-hook
   default: False
   manual: True
 
+flag mkdepend-output
+  description: Build with the MkDependOutput dependency output API.
+  default: False
+  manual: True
+
 common warnings
   ghc-options:
     -Wall
@@ -62,6 +67,9 @@ library
     CliWorker.DependencyPackages
     CliWorker.DependencyScan
     CliWorker.MappedAbi
+
+  if flag(mkdepend-output)
+    cpp-options: -DGHC_WORKER_MKDEPEND_OUTPUT
 
   if flag(iface-cache-hook)
     cpp-options: -DGHC_WORKER_IFACE_CACHE
