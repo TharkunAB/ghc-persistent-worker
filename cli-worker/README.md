@@ -63,7 +63,7 @@ runs normal preprocessing and verifies the current buffer and selected
 header paths before reuse. The worker uses stock parsing for ineligible
 inputs and leaves invalid cache files intact. This option is off by
 default and independent of the empty CPP cache. The positive cache uses
-`positive-cpp-v3.cache`. When the store reaches 1 MiB, a write gives the
+`positive-cpp-v4.cache`. When the store reaches 1 MiB, a write gives the
 current scan's records priority. An older store uses a separate file.
 
 Single-module compilation uses a new daemon when the ordered database stack

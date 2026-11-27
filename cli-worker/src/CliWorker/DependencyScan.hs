@@ -25,6 +25,11 @@ import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+import Data.ByteString.Builder qualified as Builder
+import Data.ByteString.Lazy qualified as BL
+import Data.Word (Word32)
+#endif
 import Data.ByteString.Internal (fromForeignPtr)
 import Data.Char (isAscii, isDigit, isHexDigit, isSpace, toLower)
 import Data.List (find, isPrefixOf, isSuffixOf)
@@ -56,7 +61,6 @@ import GHC.Driver.Hooks (runPhaseHook)
 import GHC.Driver.Session (pgm_P)
 import System.FilePath (addTrailingPathSeparator)
 import GHC.Driver.MakeFile (doMkDependModuleGraphWithCppDeps)
-import Text.Read (readMaybe)
 import GHC.Driver.Phases qualified as Phases
 import GHC.Driver.Pipeline.Execute (phaseOutputFilenameNew, runCppPhaseWithMacroHeader, runPhase)
 import GHC.Driver.Pipeline.Phases (PhaseHook (..), TPhase (..))
@@ -718,7 +722,7 @@ openPositiveCppCache abiHash root libdir args directory = case directory of
       case identity of
         Nothing -> pure Nothing
         Just known -> do
-          let file = path </> "positive-cpp-v3.cache"
+          let file = path </> "positive-cpp-v4.cache"
           loaded <- readPositiveCppBytes file
           pure $ do
             entries <- decodePositiveCppCache loaded
@@ -739,19 +743,49 @@ decodePositiveCppCache :: Either IOError BS.ByteString -> Maybe PositiveCppEntri
 decodePositiveCppCache loaded = case loaded of
     Left err | isDoesNotExistError err -> Just Map.empty
     Right bytes | BS.length bytes <= cppCacheLimit -> do
-      (version : checksum : rows) <- pure (BS8.lines bytes)
-      let payload = BS8.unlines rows
-      guard (version == positiveCppCacheVersion)
-      guard (checksum == cppCacheChecksum payload)
-      records <- readMaybe (BS8.unpack payload) :: Maybe [(String, [FilePath])]
-      guard (all (\(key, paths) -> length key == 32 && all isHexDigit key
-                   && all plainPositivePath paths) records)
-      let entries = Map.fromList [(BS8.pack key, paths) | (key, paths) <- records]
+      rest <- BS.stripPrefix (positiveCppCacheVersion <> BS8.pack "\n") bytes
+      let (digest, framed) = BS.splitAt 32 rest
+      (10, payload) <- BS.uncons framed
+      guard (digest == cppCacheChecksum payload)
+      records <- decodePositiveCppRows [] payload
+      let entries = Map.fromList records
       entries <$ guard (length records == Map.size entries)
     _ -> Nothing
 
 positiveCppCacheVersion :: BS.ByteString
-positiveCppCacheVersion = BS8.pack "ghc-worker-positive-cpp-v3"
+positiveCppCacheVersion = BS8.pack "ghc-worker-positive-cpp-v4"
+
+{- Note [Positive CPP binary records]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Each row stores a 32-byte hexadecimal key followed by a big-endian
+Word32 path count. Each path is nonempty printable ASCII terminated by
+NUL. EOF ends the rows. Before converting the count to Int, check it
+against half the remaining bytes. Every path consumes at least two
+bytes. A partial row, a duplicate key, or data beyond the byte cap
+invalidates the entire file.
+-}
+
+-- | Decode the bounded payload into rows for duplicate-key validation.
+decodePositiveCppRows ::
+  [(BS.ByteString, [FilePath])] -> BS.ByteString -> Maybe [(BS.ByteString, [FilePath])]
+decodePositiveCppRows rows input
+  | BS.null input = Just rows
+  | BS.length input < 36 = Nothing
+  | otherwise = do
+      let (key, framed) = BS.splitAt 32 input
+          (count, body) = BS.splitAt 4 framed
+          n = BS.foldl' (\i byte -> 256 * i + fromIntegral byte) (0 :: Word32) count
+      guard (BS8.all isHexDigit key && n <= fromIntegral (BS.length body `div` 2))
+      (paths, rest) <- decodePaths (fromIntegral n) [] body
+      decodePositiveCppRows ((key, paths) : rows) rest
+  where
+    decodePaths :: Int -> [FilePath] -> BS.ByteString -> Maybe ([FilePath], BS.ByteString)
+    decodePaths 0 paths rest = Just (reverse paths, rest)
+    decodePaths n paths current = do
+      let (path, framed) = BS.break (== 0) current
+      (0, rest) <- BS.uncons framed
+      guard (not (BS.null path) && BS.all (\byte -> byte >= 32 && byte <= 126) path)
+      decodePaths (n - 1) (BS8.unpack path : paths) rest
 
 -- | Merge current certified rows into the latest valid store and replace it.
 writePositiveCppCache :: FilePath -> PositiveCppSnapshot -> PositiveCppEntries -> IO ()
@@ -766,17 +800,16 @@ writePositiveCppCache path snapshot entries = do
     forM_ existing \previous -> do
       unless (entries `Map.isSubmapOf` previous) do
         let candidates = Map.toAscList entries ++ Map.toAscList (Map.difference previous entries)
-            -- Each row pays for a delimiter. The last delimiter is the
-            -- closing bracket. Reserve the other bracket, newline, and header.
-            budget = cppCacheLimit - BS.length positiveCppCacheVersion - 36
+            budget = cppCacheLimit - BS.length positiveCppCacheVersion - 34
             addRow (remaining, rows) (key, paths) =
-              let row = BS8.pack (show (BS8.unpack key, paths))
-                  cost = BS.length row + 1
+              let cost = 36 + sum (map ((+ 1) . length) paths)
+                  row = Builder.byteString key <> Builder.word32BE (fromIntegral (length paths))
+                    <> foldMap (\header -> Builder.string8 header <> Builder.word8 0) paths
                in if cost <= remaining
-                    then (remaining - cost, row : rows)
+                    then (remaining - cost, rows <> row)
                     else (remaining, rows)
-            (_, kept) = foldl' addRow (budget, []) candidates
-            payload = BS8.pack "[" <> BS.intercalate (BS8.pack ",") (reverse kept) <> BS8.pack "]\n"
+            (_, kept) = foldl' addRow (budget, mempty) candidates
+            payload = BL.toStrict (Builder.toLazyByteString kept)
             bytes = BS8.unlines [positiveCppCacheVersion, cppCacheChecksum payload] <> payload
         bracket
           (openBinaryTempFile (takeDirectory path) ".ghc-worker-positive-cpp.tmp")

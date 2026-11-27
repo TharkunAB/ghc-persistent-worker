@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Write positive CPP dependency records to a bounded binary v4
+  store. Keep the checksum, atomic writer and exact snapshot
+  check. The v4 file is separate from v3. On the 943-module
+  workload, v4 retained all 5,195 old records and admitted
+  104 current records. Median first admission took 5.787 s
+  versus 6.327 s in four alternating pairs. Fresh restarts took
+  3.964 s versus 4.308 s. Stock outputs matched. Jobs 7460 and
+  7461 verified capacity, corruption and concurrent writes.
+
 - Activate `7d77754` on shared Stage0 GHC 10.1.20261127
   (`cafe7121a8e6`). The exact packaged worker took 5.138 s versus
   5.338 s on `3c6ed41` for the first 943-module request against a
