@@ -13,8 +13,14 @@ import GHC.Utils.Logger (Logger)
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 import CliWorker.DependencyInputs (DependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, globalPackageCacheStamp, matchesGlobalPackageCacheStamp, refreshDependencyInputs, sameGlobalDependencyInputs)
 import CliWorker.MappedAbi (mappedAbiFingerprint)
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+import CliWorker.Socket (withExclusiveFlock)
+#endif
 import Control.Exception (bracket, finally)
 import Control.Monad (guard, unless, when)
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+import Control.Monad (forM_)
+#endif
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.ByteString qualified as BS
@@ -408,7 +414,7 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
                     , Just (_, known) <- [Map.lookup node markerInfo]
                     , validPositivePaths (Map.restrictKeys newMarkers known) paths]
             unless (entries `Map.isSubmapOf` cppEntries) $
-              writePositiveCppCache path (Map.union entries cppEntries)
+              writePositiveCppCache path entries
           Nothing -> pure ()
 #endif
         case cache of
@@ -704,7 +710,7 @@ openPositiveCppCache abiHash root libdir args directory = case directory of
       case identity of
         Nothing -> pure Nothing
         Just known -> do
-          let file = path </> "positive-cpp-v2.cache"
+          let file = path </> "positive-cpp-v3.cache"
           entries <- readPositiveCppCache file
           pure $ (file, fingerprintString (show (known, root, libdir, args)),) <$> entries
 
@@ -721,7 +727,7 @@ readPositiveCppCache path = do
     Right bytes | BS.length bytes <= cppCacheLimit -> do
       (version : checksum : rows) <- pure (BS8.lines bytes)
       let payload = BS8.unlines rows
-      guard (version == BS8.pack "ghc-worker-positive-cpp-v2")
+      guard (version == positiveCppCacheVersion)
       guard (checksum == cppCacheChecksum payload)
       records <- readMaybe (BS8.unpack payload) :: Maybe [(String, [FilePath])]
       guard (all (\(key, paths) -> length key == 32 && all isHexDigit key
@@ -730,22 +736,37 @@ readPositiveCppCache path = do
       entries <$ guard (length records == Map.size entries)
     _ -> Nothing
 
--- | Replace a valid store using an atomic rename.
+positiveCppCacheVersion :: BS.ByteString
+positiveCppCacheVersion = BS8.pack "ghc-worker-positive-cpp-v3"
+
+-- | Merge current certified rows into the latest valid store and replace it.
 writePositiveCppCache :: FilePath -> Map.Map BS.ByteString [FilePath] -> IO ()
 writePositiveCppCache path entries = do
-  let payload = BS8.pack (show [(BS8.unpack key, paths) | (key, paths) <- Map.toAscList entries] ++ "\n")
-      bytes = BS8.unlines [BS8.pack "ghc-worker-positive-cpp-v2", cppCacheChecksum payload] <> payload
-  existing <- readPositiveCppCache path
-  when (BS.length bytes <= cppCacheLimit && maybe False (const True) existing) do
-    _ <- tryIOError $
-      bracket
-        (openBinaryTempFile (takeDirectory path) ".ghc-worker-positive-cpp.tmp")
-        (\(temp, handle) -> do
-          _ <- tryIOError (hClose handle)
-          _ <- tryIOError (removeFile temp)
-          pure ())
-        (\(temp, handle) -> BS.hPut handle bytes >> hClose handle >> renameFile temp path)
-    pure ()
+  _ <- tryIOError $ withExclusiveFlock (path ++ ".lock") do
+    existing <- readPositiveCppCache path
+    forM_ existing \previous -> do
+      unless (entries `Map.isSubmapOf` previous) do
+        let candidates = Map.toAscList entries ++ Map.toAscList (Map.difference previous entries)
+            -- Each row pays for a delimiter. The last delimiter is the
+            -- closing bracket. Reserve the other bracket, newline, and header.
+            budget = cppCacheLimit - BS.length positiveCppCacheVersion - 36
+            addRow (remaining, rows) (key, paths) =
+              let row = BS8.pack (show (BS8.unpack key, paths))
+                  cost = BS.length row + 1
+               in if cost <= remaining
+                    then (remaining - cost, row : rows)
+                    else (remaining, rows)
+            (_, kept) = foldl' addRow (budget, []) candidates
+            payload = BS8.pack "[" <> BS.intercalate (BS8.pack ",") (reverse kept) <> BS8.pack "]\n"
+            bytes = BS8.unlines [positiveCppCacheVersion, cppCacheChecksum payload] <> payload
+        bracket
+          (openBinaryTempFile (takeDirectory path) ".ghc-worker-positive-cpp.tmp")
+          (\(temp, handle) -> do
+            _ <- tryIOError (hClose handle)
+            _ <- tryIOError (removeFile temp)
+            pure ())
+          (\(temp, handle) -> BS.hPut handle bytes >> hClose handle >> renameFile temp path)
+  pure ()
 
 -- | Build a receipt from the current buffer and selected marker existence.
 positiveCppKey :: HscEnv -> Fingerprint -> GHC.ModSummary -> FilePath

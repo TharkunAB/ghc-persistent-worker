@@ -2,6 +2,14 @@
 
 ## 2026-11-27
 
+- Keep accepting positive CPP dependency records when the disk store
+  reaches 1 MiB. The version-3 format retains current scan records
+  first and merges concurrent writes under a lock. Hits leave the
+  store intact. On the packaged Stage0 toolchain, a 3,460-record
+  store accepted a new record and a fresh daemon reused it. Two
+  independent writers preserved both updates with exact stock GHC
+  output. Pueue job 7317 verified the candidate.
+
 - Activate the cross-`TMPDIR` worker `8a03b68` for shared Stage0
   GHC 10.1.20261127 (`cafe7121a8e6`). The packaged worker took 3.886 s
   versus 5.373 s for `ad8a24f` across four alternating fresh-daemon
