@@ -18,7 +18,13 @@ import CliWorker.Compat (
   summariseSource,
   summaryDirectImports,
  )
-import CliWorker.Socket (CompileRequest (..), CompileResponse (..), withCaptureHandles)
+import CliWorker.DependencyScan (DependencyScanner, newDependencyScanner, scanDependencies)
+import CliWorker.Socket (
+  CompileRequest (..),
+  CompileResponse (..),
+  retryWithRealGhc,
+  withCaptureHandles,
+ )
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
 import Control.Concurrent.STM (
   TVar,
@@ -250,6 +256,7 @@ data WorkerState = WorkerState
   , wsHomeModCache :: !(TVar (Map (UnitId, FilePath) CachedHomeMod))
   , wsInterp :: !(TVar (Maybe Interp))
   , wsInitialEnv :: !(Map String (Maybe String))
+  , wsScanner :: !DependencyScanner
   , wsGate :: !CohortGate
   }
 
@@ -277,6 +284,7 @@ trackedEnvKeys =
 newWorkerState :: Maybe FilePath -> IO WorkerState
 newWorkerState mbTopDir = do
   wsBaseEnv <- initHscEnv mbTopDir
+  wsScanner <- newDependencyScanner mbTopDir
   wsUnitLock <- newMVar emptyUnitDbCache
   wsUnitCache <- newTVarIO Map.empty
   wsHomeModCache <- newTVarIO Map.empty
@@ -297,6 +305,7 @@ newWorkerState mbTopDir = do
       , wsHomeModCache
       , wsInterp
       , wsInitialEnv
+      , wsScanner
       , wsGate
       }
 
@@ -654,14 +663,30 @@ lock), so 'makeThreadSafe' is both unnecessary and unsound for console dumps.
 compileSingleModule :: WorkerState -> CompileRequest -> IO CompileResponse
 compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
   let ctx = ProcessContext {pcCwd = reqCwd, pcEnv = reqEnv}
-      wantExcl = needsExclusiveGate reqArgs
+      isScan = take 1 reqArgs == ["-M"]
+      wantExcl = isScan || needsExclusiveGate reqArgs
   withCohortGate ws ctx wantExcl do
     (exitCode, respStdout, respStderr) <- withCaptureHandles \outH errH -> do
       rawLogger <- initLogger
       -- See Note [Per-Request Logger Without makeThreadSafe].
       let logger0 = pushLogHook (const (defaultLogActionWithHandles outH errH)) rawLogger
-      tmpfs <- initTmpFs
-      runCompile ws reqCwd reqEnv reqArgs outH errH logger0 tmpfs
+      if isScan
+        then do
+          result <- try @SomeException (scanDependencies ws.wsScanner logger0 reqArgs)
+          case result of
+            Left ex | Just (SomeAsyncException _) <- fromException ex -> throwIO ex
+            Left ex -> do
+              when (lookup "GHC_WORKER_TRACE_DEPS" reqEnv == Just "1") $
+                hPutStrLn errH ("ghc-worker-deps: " ++ displayException ex)
+              pure retryWithRealGhc
+            Right Nothing -> pure retryWithRealGhc
+            Right (Just stats) -> do
+              when (lookup "GHC_WORKER_TRACE_DEPS" reqEnv == Just "1") $
+                hPutStrLn errH ("ghc-worker-deps: " ++ stats)
+              pure 0
+        else do
+          tmpfs <- initTmpFs
+          runCompile ws reqCwd reqEnv reqArgs outH errH logger0 tmpfs
     pure CompileResponse {respExitCode = exitCode, respStdout, respStderr}
 
 runCompile ::

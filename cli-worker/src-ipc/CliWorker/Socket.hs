@@ -9,6 +9,7 @@ module CliWorker.Socket (
   SocketFd (..),
   CompileRequest (..),
   CompileResponse (..),
+  retryWithRealGhc,
   ignoreSigPipe,
   withUnixListener,
   acceptClient,
@@ -110,6 +111,11 @@ data CompileResponse = CompileResponse
   , respStderr :: !ByteString
   }
   deriving stock (Eq, Show)
+
+-- | Ask the shim to rerun the request with the real compiler. GHC process exit
+-- codes are nonnegative. The wire format preserves signed 32-bit values.
+retryWithRealGhc :: Int32
+retryWithRealGhc = -1
 
 foreign import capi unsafe "sys/socket.h value AF_UNIX"
   c_AF_UNIX :: CInt

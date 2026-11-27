@@ -1,3 +1,5 @@
+{-# LANGUAGE CPP #-}
+
 -- | Drop-in @ghc@ CLI front-end for @ghc-worker-daemon@.
 --
 -- @ghc-shim@ inspects command-line arguments (including @\@response@ files),
@@ -17,6 +19,7 @@ import CliWorker.Socket (
   connectUnixMaybe,
   ignoreSigPipe,
   recvResponse,
+  retryWithRealGhc,
   sendRequest,
   withExclusiveFlock,
  )
@@ -137,7 +140,26 @@ data ClassifiedArgs
       , caWayMask :: !Word64
       , caPkgDbFlagsMask :: !Word64
       }
+  | InterceptDependencies
+      { caDaemonArgs :: ![String]
+      , caCliTopDir :: !(Maybe FilePath)
+      , caPkgDbs :: ![FilePath]
+      , caWayMask :: !Word64
+      , caPkgDbFlagsMask :: !Word64
+      }
   deriving stock (Eq, Show)
+
+-- | Use the cached Makefile emitter on the GHC API versions it supports.
+supportsDependencyScan :: Bool
+#if __GLASGOW_HASKELL__ == 1001
+supportsDependencyScan = True
+#else
+supportsDependencyScan = False
+#endif
+
+-- | Compilation modes handled by the worker.
+data WorkerMode = NoMode | SingleCompile | Dependencies
+  deriving stock (Eq)
 
 -- | Entry point for the @ghc-shim@ executable.
 runShim :: IO ()
@@ -155,82 +177,109 @@ runShim = do
   expanded <- expandArgs rawArgs 0
   classified <- case expanded of
     Nothing -> execRealGhc realGhc rawArgs
-    Just args -> pure (classifyGhcArgs args)
-
-  case classified of
-    PassthroughToRealGhc ->
-      execRealGhc realGhc rawArgs
-    InterceptSingleCompile {..} -> do
-      eCwd <- tryIOError getCurrentDirectory
-      cwd <- case eCwd of
-        Left _ -> execRealGhc realGhc rawArgs
-        Right d -> pure d
-
-      daemonBin <- resolveDaemonBin selfExe
-      daemonCanon <- canonicalizeOrKeep daemonBin
-      mbConfiguredTopDir <- resolveConfiguredTopDir selfExe caCliTopDir
-      sockDir <- resolveSocketDir
-      sockKey <-
-        computeSocketKey
-          realGhcCanon
-          daemonCanon
-          mbConfiguredTopDir
-          caWayMask
-          caPkgDbFlagsMask
-          caPkgDbs
-      let sockPath = sockDir </> (sockKey ++ ".sock")
-
-      idleTimeout <- lookupNonEmptyEnv "GHC_WORKER_IDLE_TIMEOUT" "900"
-      isStrict <- (== Just "1") <$> lookupEnv "GHC_WORKER_STRICT"
-
-      mbSock0 <- connectUnixMaybe sockPath
-      mbSock <- case mbSock0 of
-        Just s -> pure (Just s)
-        Nothing -> do
-          effectiveTopDir <- case mbConfiguredTopDir of
-            Just td -> pure (Just td)
-            Nothing -> queryLibDirFromGhc realGhc
-          connectOrSpawnDaemon sockDir sockPath daemonCanon effectiveTopDir idleTimeout
-
-      sock <- case mbSock of
-        Just s -> pure s
-        Nothing
-          | isStrict -> do
-              hPutStrLn stderr ("ghc-shim: failed to connect/spawn daemon at " ++ sockPath)
-              exitWith (ExitFailure 2)
-          | otherwise ->
+    Just args -> do
+      let mode = classifyGhcArgs args
+      rtsEnv <- lookupEnv "GHCRTS"
+      case mode of
+        -- A live daemon cannot honor per-invocation RTS output or resource limits.
+        InterceptDependencies {}
+          | "+RTS" `elem` args || maybe False (not . null) rtsEnv ->
               execRealGhc realGhc rawArgs
+        _ -> pure mode
 
-      fullEnv <- getEnvironment
-      let relevantEnv = filter (isRelevantEnvKey . fst) fullEnv
-          req =
-            CompileRequest
-              { reqCwd = cwd
-              , reqArgs = caDaemonArgs
-              , reqEnv = relevantEnv
-              }
+  (isScan, daemonArgs, topDirFlag, packageDbs, wayMask, dbMask) <- case classified of
+    PassthroughToRealGhc -> execRealGhc realGhc rawArgs
+    InterceptSingleCompile {..} -> pure (False, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
+    InterceptDependencies {..} -> pure (True, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
+  depsOnly <- (== Just "1") <$> lookupEnv "GHC_WORKER_DEPS_ONLY"
+  when (depsOnly && not isScan) (execRealGhc realGhc rawArgs)
+  eCwd <- tryIOError getCurrentDirectory
+  cwd <- case eCwd of
+    Left _ -> execRealGhc realGhc rawArgs
+    Right d -> pure d
 
-      eResp <-
-        ( try @SomeException do
-            sendRequest sock req
-            recvResponse sock
-        )
-          `finallyClose` sock
+  daemonBin <- resolveDaemonBin selfExe
+  daemonCanon <- canonicalizeOrKeep daemonBin
+  configuredTopDir <- resolveConfiguredTopDir selfExe topDirFlag
+  mbConfiguredTopDir <- traverse canonicalizeOrKeep configuredTopDir
+  sockDir <- resolveSocketDir
+  baseKey <-
+    computeSocketKey
+      realGhcCanon
+      daemonCanon
+      mbConfiguredTopDir
+      wayMask
+      dbMask
+      packageDbs
+  fullEnv <- getEnvironment
+  -- A scan daemon inherits its request environment. Keep its package lookup,
+  -- preprocessor and working directory separate from concurrent -c jobs.
+  let sockKey
+        | isScan =
+            show
+              ( fingerprintString
+                  (show (baseKey, cwd, sort (filter (scanEnvironmentKey . fst) fullEnv), packageDbs))
+              )
+        | otherwise = baseKey
+      sockPath = sockDir </> (sockKey ++ ".sock")
 
-      case eResp of
-        Left ex
-          | Just (SomeAsyncException _) <- fromException ex -> throwIO ex
-          | isStrict -> do
-              hPutStrLn stderr ("ghc-shim: daemon IPC error: " ++ displayException ex)
-              exitWith (ExitFailure 2)
-          | otherwise ->
-              execRealGhc realGhc rawArgs
-        Right CompileResponse {respExitCode, respStdout, respStderr} -> do
-          unlessBSNull respStdout \bs -> BS.hPut stdout bs >> hFlush stdout
-          unlessBSNull respStderr \bs -> BS.hPut stderr bs >> hFlush stderr
-          if respExitCode == 0
-            then exitWith ExitSuccess
-            else exitWith (ExitFailure (fromIntegral respExitCode))
+  idleTimeout <- lookupNonEmptyEnv "GHC_WORKER_IDLE_TIMEOUT" "900"
+  isStrict <- (== Just "1") <$> lookupEnv "GHC_WORKER_STRICT"
+
+  mbSock0 <- connectUnixMaybe sockPath
+  mbSock <- case mbSock0 of
+    Just s -> pure (Just s)
+    Nothing -> do
+      effectiveTopDir <- case mbConfiguredTopDir of
+        Just td -> pure (Just td)
+        Nothing -> queryLibDirFromGhc realGhc
+      connectOrSpawnDaemon sockDir sockPath daemonCanon effectiveTopDir idleTimeout
+
+  sock <- case mbSock of
+    Just s -> pure s
+    Nothing
+      | isStrict -> do
+          hPutStrLn stderr ("ghc-shim: failed to connect/spawn daemon at " ++ sockPath)
+          exitWith (ExitFailure 2)
+      | otherwise ->
+          execRealGhc realGhc rawArgs
+
+  let relevantEnv = filter (isRelevantEnvKey . fst) fullEnv
+      req =
+        CompileRequest
+          { reqCwd = cwd
+          , reqArgs = daemonArgs
+          , reqEnv = relevantEnv
+          }
+
+  eResp <-
+    ( try @SomeException do
+        sendRequest sock req
+        recvResponse sock
+    )
+      `finallyClose` sock
+
+  case eResp of
+    Left ex
+      | Just (SomeAsyncException _) <- fromException ex -> throwIO ex
+      | isStrict -> do
+          hPutStrLn stderr ("ghc-shim: daemon IPC error: " ++ displayException ex)
+          exitWith (ExitFailure 2)
+      | otherwise ->
+          execRealGhc realGhc rawArgs
+    Right CompileResponse {respExitCode, respStderr}
+      | isScan && respExitCode == retryWithRealGhc -> do
+          trace <- lookupEnv "GHC_WORKER_TRACE_DEPS"
+          when (trace == Just "1") do
+            hPutStrLn stderr "ghc-worker-deps: bypass"
+            unlessBSNull respStderr (BS.hPut stderr)
+          execRealGhc realGhc rawArgs
+    Right CompileResponse {respExitCode, respStdout, respStderr} -> do
+      unlessBSNull respStdout \bs -> BS.hPut stdout bs >> hFlush stdout
+      unlessBSNull respStderr \bs -> BS.hPut stderr bs >> hFlush stderr
+      if respExitCode == 0
+        then exitWith ExitSuccess
+        else exitWith (ExitFailure (fromIntegral respExitCode))
   where
     unlessBSNull bs act
       | BS.null bs = pure ()
@@ -386,12 +435,12 @@ tokenizeResponseFile = skipSpaces
 -- or direct passthrough to @real_ghc@.
 classifyGhcArgs :: [String] -> ClassifiedArgs
 classifyGhcArgs =
-  step False False False Nothing 0 0 [] [] []
+  step False False NoMode Nothing 0 0 [] [] []
   where
     step ::
       Bool ->
       Bool ->
-      Bool ->
+      WorkerMode ->
       Maybe FilePath ->
       Word64 ->
       Word64 ->
@@ -400,9 +449,9 @@ classifyGhcArgs =
       [FilePath] ->
       [String] ->
       ClassifiedArgs
-    step inRts noMoreRts hasC mbTop wayMask dbMask revDaemon revDbs inputs = \case
+    step inRts noMoreRts mode mbTop wayMask dbMask revDaemon revDbs inputs = \case
       []
-        | hasC
+        | mode == SingleCompile
         , [singleInput] <- inputs
         , isHaskellSource singleInput ->
             InterceptSingleCompile
@@ -412,20 +461,24 @@ classifyGhcArgs =
               , caWayMask = wayMask
               , caPkgDbFlagsMask = dbMask
               }
+        | mode == Dependencies
+        , not (null inputs)
+        , all isHaskellSource inputs ->
+            InterceptDependencies ("-M" : reverse revDaemon) mbTop (reverse revDbs) wayMask dbMask
         | otherwise ->
             PassthroughToRealGhc
       arg : rest
         | inRts ->
             if arg == "-RTS"
-              then step False noMoreRts hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
-              else step True noMoreRts hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
+              then step False noMoreRts mode mbTop wayMask dbMask revDaemon revDbs inputs rest
+              else step True noMoreRts mode mbTop wayMask dbMask revDaemon revDbs inputs rest
         | not noMoreRts && arg == "--RTS" ->
-            step False True hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
+            step False True mode mbTop wayMask dbMask revDaemon revDbs inputs rest
         | not noMoreRts && arg == "+RTS" ->
-            step True False hasC mbTop wayMask dbMask revDaemon revDbs inputs rest
+            step True False mode mbTop wayMask dbMask revDaemon revDbs inputs rest
         | arg == "--" ->
             let allInputs = reverse inputs ++ filter (not . null) rest
-             in if hasC && length allInputs == 1 && all isHaskellSource allInputs
+             in if mode == SingleCompile && length allInputs == 1 && all isHaskellSource allInputs
                   then
                     InterceptSingleCompile
                       { caDaemonArgs = reverse revDaemon ++ ("--" : rest)
@@ -439,7 +492,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               (Just (drop 2 arg))
               wayMask
               dbMask
@@ -447,13 +500,16 @@ classifyGhcArgs =
               revDbs
               inputs
               rest
+        | arg == "-M" && mode == NoMode && supportsDependencyScan ->
+            step False noMoreRts Dependencies mbTop wayMask dbMask revDaemon revDbs inputs rest
         | isForbiddenFlag arg ->
             PassthroughToRealGhc
-        | arg == "-c" ->
+        | arg == "-c"
+        , mode /= Dependencies ->
             step
               False
               noMoreRts
-              True
+              SingleCompile
               mbTop
               wayMask
               dbMask
@@ -465,7 +521,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               (wayMask .|. 1)
               dbMask
@@ -477,7 +533,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               (wayMask .|. 2)
               dbMask
@@ -489,7 +545,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               (wayMask .|. 4)
               dbMask
@@ -501,7 +557,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               (wayMask .|. 8)
               dbMask
@@ -513,7 +569,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               wayMask
               (dbMask .|. 1)
@@ -525,7 +581,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               wayMask
               (dbMask .|. 2)
@@ -537,7 +593,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               wayMask
               (dbMask .|. 4)
@@ -550,7 +606,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               wayMask
               dbMask
@@ -562,7 +618,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               wayMask
               dbMask
@@ -574,7 +630,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               wayMask
               dbMask
@@ -588,7 +644,7 @@ classifyGhcArgs =
                 step
                   False
                   noMoreRts
-                  hasC
+                  mode
                   mbTop
                   wayMask
                   dbMask
@@ -602,7 +658,7 @@ classifyGhcArgs =
             step
               False
               noMoreRts
-              hasC
+              mode
               mbTop
               wayMask
               dbMask
@@ -611,21 +667,7 @@ classifyGhcArgs =
               inputs
               rest
         | otherwise ->
-            case inputs of
-              [] ->
-                step
-                  False
-                  noMoreRts
-                  hasC
-                  mbTop
-                  wayMask
-                  dbMask
-                  (arg : revDaemon)
-                  revDbs
-                  [arg]
-                  rest
-              _ ->
-                PassthroughToRealGhc
+            step False noMoreRts mode mbTop wayMask dbMask (arg : revDaemon) revDbs (arg : inputs) rest
 
 isHaskellSource :: FilePath -> Bool
 isHaskellSource path =
@@ -784,6 +826,25 @@ sepFlags =
     , "-fghci-browser-playwright-launch-opts"
     , "-fprof-caller-cc-filters"
     ]
+
+-- | Keep the compilation environment stable across queued jobs. Job IDs and
+-- client controls select the queue, resource scope, or tracing.
+scanEnvironmentKey :: String -> Bool
+scanEnvironmentKey key =
+  not ("PUEUE_" `isPrefixOf` key)
+    && key
+      `notElem` [ "_"
+                , "SHLVL"
+                , "OLDPWD"
+                , "INVOCATION_ID"
+                , "SYSTEMD_EXEC_PID"
+                , "CAPPED_UNIT"
+                , "HEAVY_PEAKS"
+                , "GHC_WORKER_TRACE_DEPS"
+                , "GHC_WORKER_STRICT"
+                , "GHC_WORKER_IDLE_TIMEOUT"
+                , "GHC_WORKER_DEPS_ONLY"
+                ]
 
 isRelevantEnvKey :: String -> Bool
 isRelevantEnvKey key =

@@ -1,0 +1,404 @@
+{-# LANGUAGE CPP #-}
+
+-- | Reuse GHC's dependency analysis and Makefile rows between compatible requests.
+module CliWorker.DependencyScan (
+  DependencyScanner,
+  newDependencyScanner,
+  scanDependencies,
+) where
+
+import GHC.Utils.Logger (Logger)
+
+#if __GLASGOW_HASKELL__ == 1001
+import CliWorker.DependencyInputs (DependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, refreshDependencyInputs)
+import Control.Exception (bracket, finally)
+import Control.Monad (guard, when)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Maybe (MaybeT (..))
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BS8
+import Data.Char (isAscii, isSpace)
+import Data.List (isPrefixOf, isSuffixOf)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import GHC qualified
+import GHC.Data.FastString (unpackFS)
+import GHC.Data.Graph.Directed (SCC (..))
+import GHC.Data.Maybe (MaybeErr (..))
+import GHC.Driver.Config.Logger (initLogFlags)
+import GHC.Driver.Env (HscEnv (..), hsc_known_home_modules, hsc_mod_graph, setModuleGraph)
+import GHC.Driver.Flags (GeneralFlag (Opt_KeepTmpFiles))
+import GHC.Driver.MakeFile (doMkDependModuleGraph)
+import GHC.Driver.Monad (Session (Session), reflectGhc)
+import GHC.Driver.Session (DynFlags (..), GhcMode (MkDepend), gopt, xopt)
+import GHC.LanguageExtensions.Type qualified as LangExt
+import GHC.Types.Error (MessageClass (MCDiagnostic, MCInfo), Severity (..), isEmptyMessages)
+import GHC.Types.SrcLoc (noLoc, noSrcSpan, srcSpanFileName_maybe, unLoc)
+import GHC.Unit.Env (preloadUnitsInfo)
+import GHC.Unit.Info (collectIncludeDirs)
+import GHC.Unit.Module.Graph (
+  ModuleGraphNode (..),
+  ModuleNodeEdge (edgeTargetKey),
+  ModuleNodeInfo (..),
+  NodeKey,
+  mapMG,
+  mkModuleGraph,
+  mkNodeKey,
+ )
+import GHC.Unit.Module.ModSummary (msHiFilePath, msHsFilePath, msObjFilePath)
+import GHC.Utils.Fingerprint (Fingerprint, fingerprint0)
+import GHC.Utils.Logger (initLogger, logFlags, pushLogHook, putLogMsg, setLogFlags)
+import GHC.Utils.Misc (Direction (Forwards), escapeSpaces, reslash)
+import GHC.Utils.Outputable (text)
+import GHC.Utils.TmpFs (cleanTempDirs, cleanTempFiles, initTmpFs, withSystemTempDirectory)
+import System.Directory (copyFile, doesFileExist, getCurrentDirectory, removeFile, renameFile)
+import System.Environment (lookupEnv)
+import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
+import System.IO.Error (tryIOError)
+import System.FilePath (makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
+
+-- | The latest compatible scan context and dependency rows.
+data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef (Maybe Prepared))
+
+data Prepared = Prepared
+  { preparedArgs :: [String]
+  , preparedEnv :: HscEnv
+  , preparedSources :: [FilePath]
+  , preparedDiscovered :: [FilePath]
+  , preparedInputs :: DependencyInputs
+  , preparedRows :: Map.Map NodeKey CachedRows
+  , preparedWarningSources :: Set.Set FilePath
+  }
+
+data CachedRows = CachedRows
+  { rowHash :: Fingerprint
+  , rowStart :: BS.ByteString
+  , rowEdges :: [(NodeKey, Maybe FilePath)]
+  , rowHeaders :: [FilePath]
+  , rowBytes :: [BS.ByteString]
+  }
+
+-- | Construct an empty scanner. The caller serializes access and sets cwd and environment.
+newDependencyScanner :: Maybe FilePath -> IO DependencyScanner
+newDependencyScanner libdir = DependencyScanner libdir <$> newIORef Nothing
+
+-- | Scan one expanded @-M@ argument vector. A miss delegates to a regular GHC process.
+scanDependencies :: DependencyScanner -> Logger -> [String] -> IO (Maybe String)
+scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) = runMaybeT do
+  guard (not (any ("-ddump" `isPrefixOf`) options))
+  guard ("-fdiagnostics-as-json" `notElem` options)
+  previous <- liftIO (readIORef state)
+  let candidate = previous >>= \p -> p <$ guard (preparedArgs p == args)
+  env <- liftIO $ maybe (GHC.runGhc libdir GHC.getSession) (pure . preparedEnv) candidate
+  tmpfs <- liftIO initTmpFs
+  diagnostics <- liftIO (newIORef [])
+  let recordDiagnostic forward flags msgClass sourceSpan doc = case msgClass of
+        MCDiagnostic SevIgnore _ _ -> pure ()
+        MCDiagnostic severity _ _ -> do
+          let owner = case severity of
+                SevWarning -> unpackFS <$> srcSpanFileName_maybe sourceSpan
+                _ -> Nothing
+              action = forward flags msgClass sourceSpan doc
+          atomicModifyIORef' diagnostics (\entries -> ((owner, action) : entries, ()))
+        _ -> forward flags msgClass sourceSpan doc
+      scanLogger = pushLogHook recordDiagnostic $
+        setLogFlags logger (initLogFlags (hsc_dflags env))
+  sess <- liftIO (Session <$> newIORef env{hsc_logger = scanLogger, hsc_tmpfs = tmpfs})
+  liftIO (writeIORef state Nothing)
+  result <- MaybeT $ reflectGhc (runMaybeT (scan diagnostics candidate)) sess
+    `finally` (cleanTempFiles logger tmpfs >> cleanTempDirs logger tmpfs)
+  liftIO (writeIORef state (Just (fst result)))
+  pure (snd result)
+  where
+    require reason value = MaybeT $ liftIO do
+      when (case value of { Nothing -> True; Just _ -> False }) do
+        traceDeps <- lookupEnv "GHC_WORKER_TRACE_DEPS"
+        when (traceDeps == Just "1") $
+          putLogMsg logger (logFlags logger) MCInfo noSrcSpan (text ("ghc-worker-deps: " ++ reason))
+      pure value
+
+    check reason ok = require reason (() <$ guard ok)
+
+    scan diagnostics candidate = do
+      (settings, sources) <- case candidate of
+        Just p -> pure (hsc_dflags (preparedEnv p), preparedSources p)
+        Nothing -> do
+          flags <- lift GHC.getSessionDynFlags
+          (parsed, leftovers, warnings) <-
+            lift (GHC.parseDynamicFlags logger flags{ghcMode = MkDepend} (map noLoc options))
+          let (targetFlags, sourceArgs, objects) = GHC.parseTargetFiles parsed (map unLoc leftovers)
+              settings =
+                targetFlags
+                  { targetWays_ = Set.empty
+                  , objectSuf_ = "o"
+                  , hiSuf_ = "hi"
+                  , depSuffixes = if null (depSuffixes targetFlags) then [""] else depSuffixes targetFlags
+                  }
+          check "bypass: CLI options or flag warnings" (isEmptyMessages warnings && null objects && verbosity settings <= 1)
+          guard (not (gopt Opt_KeepTmpFiles settings))
+          guard (all ((== Nothing) . snd) sourceArgs)
+          let sources = map fst sourceArgs
+          lift (GHC.setSessionDynFlags settings)
+          targets <- lift (traverse (\s -> GHC.guessTarget s Nothing Nothing) sources)
+          lift (GHC.setTargets targets)
+          pure (settings, sources)
+
+      context <- lift GHC.getSession
+      root <- liftIO getCurrentDirectory
+      packageIncludes <- case preloadUnitsInfo (hsc_unit_env context) of
+        Failed _ -> require "bypass: package includes unavailable" Nothing
+        Succeeded units -> pure (collectIncludeDirs units)
+      let oldRows = maybe Map.empty preparedRows candidate
+          oldHeaders = concatMap rowHeaders (Map.elems oldRows)
+          previousSources = maybe sources preparedDiscovered candidate
+          inputs prior discovered headers = refreshDependencyInputs prior root args settings discovered packageIncludes headers
+
+      before <- liftIO (inputs (preparedInputs <$> candidate) previousSources oldHeaders) >>= require "bypass: initial input snapshot unavailable"
+      started <- liftIO getPOSIXTime
+      changed <- case candidate of
+        Nothing -> pure Set.empty
+        Just p -> require "bypass: compiler or package inputs changed" (changedDependencyInputs (preparedInputs p) before)
+      let reusable = case candidate of
+            Nothing -> False
+            Just _ -> True
+          affected ms = any ((`Set.member` changed) . normalise)
+            (msHsFilePath ms : maybe [] rowHeaders (Map.lookup (summaryKey ms) oldRows))
+          warningSources = maybe Set.empty preparedWarningSources candidate
+          invalidate ms
+            | affected ms || sourceKey root (msHsFilePath ms) `Set.member` warningSources = ms{GHC.ms_hs_hash = fingerprint0}
+            | otherwise = ms
+      lift (GHC.setSession (setModuleGraph (hsc_known_home_modules context)
+        (mapMG invalidate (hsc_mod_graph context)) context))
+      graph <- lift (GHC.depanal (depExcludeMods settings) True)
+      sorted <- require "bypass: dependency cycle or instantiation" (traverse acyclic (GHC.topSortModuleGraph False graph Nothing))
+      let nodes = [ (node, summary) | node@(ModuleNode _ (ModuleNodeCompile summary)) <- sorted ]
+          sourceRows = [(mkNodeKey node, firstRow root settings ms) | (node, ms) <- nodes]
+      guard (all (all isAscii . snd) sourceRows)
+      let nodeStarts = [(key, BS8.pack start) | (key, start) <- sourceRows]
+      guard (Set.size (Set.fromList (map snd nodeStarts)) == length nodeStarts)
+      let starts = Map.fromList nodeStarts
+          locations = Map.fromList [(mkNodeKey node, msHiFilePath ms) | (node, ms) <- nodes]
+          dependencies node = [(edgeTargetKey edge, Map.lookup (edgeTargetKey edge) locations) | edge <- edges node]
+          matches node ms rows =
+            rowHash rows == GHC.ms_hs_hash ms
+              && Just (rowStart rows) == Map.lookup (mkNodeKey node) starts
+              && rowEdges rows == dependencies node
+          reuse node ms = do
+            guard (reusable && not (affected ms))
+            prior <- Map.lookup (mkNodeKey node) oldRows
+            prior <$ guard (matches node ms prior)
+          dirty = [ (node, ms) | (node, ms) <- nodes, Nothing <- [reuse node ms] ]
+          fragment = mkModuleGraph (map fst dirty)
+          fragmentOrder = [ (mkNodeKey node, start)
+                          | AcyclicSCC node <- GHC.topSortModuleGraph False fragment Nothing
+                          , Just start <- [Map.lookup (mkNodeKey node) starts] ]
+      guard (length fragmentOrder == length dirty)
+      analysisDiagnostics <- liftIO (readIORef diagnostics)
+      owners <- require "bypass: unsupported diagnostic" (traverse fst analysisDiagnostics)
+      let warningOwners = Set.fromList (map (sourceKey root) owners)
+          graphSources = Set.fromList [sourceKey root (msHsFilePath ms) | (_, ms) <- nodes]
+      check "bypass: diagnostic outside known source files" (warningOwners `Set.isSubsetOf` graphSources)
+      liftIO (writeIORef diagnostics [])
+      newRows <- if null dirty then pure Map.empty else lift (renderRows settings fragment fragmentOrder)
+      check "bypass: diagnostic from Makefile emitter" =<< liftIO (null <$> readIORef diagnostics)
+      headers <- lift (collectHeaders settings newRows dirty)
+      let newHeaders = Map.fromList headers
+      rows <- MaybeT $ pure $ traverse (\(node, ms) -> do
+        let key = mkNodeKey node
+        cached <- case reuse node ms of
+          Just prior -> Just prior
+          Nothing -> CachedRows (GHC.ms_hs_hash ms) <$> Map.lookup key starts
+                       <*> pure (dependencies node) <*> Map.lookup key newHeaders <*> Map.lookup key newRows
+        pure (key, cached)) nodes
+      afterOld <- liftIO (inputs (Just before) previousSources oldHeaders) >>= require "bypass: input snapshot unavailable after scan"
+      check "bypass: inputs changed during scan" (afterOld == before)
+      let discovered = Set.toList (Set.fromList (sources ++ map (msHsFilePath . snd) nodes))
+      after <- liftIO (inputs (Just afterOld) discovered (concatMap (rowHeaders . snd) rows)) >>= require "bypass: final input snapshot unavailable"
+      check "bypass: newly discovered input changed near scan" (discoveredInputsPredateScan started before after)
+      scanEnv <- lift GHC.getSession
+      neutralLogger <- liftIO initLogger
+      liftIO $ do
+        installRows (depMakefile settings) (concatMap (rowBytes . snd) rows)
+        mapM_ snd (reverse analysisDiagnostics)
+      let summary = case (reusable, length dirty) of
+            (True, 0) -> "hit " ++ show (length nodes)
+            (True, n) -> "partial " ++ show n ++ "/" ++ show (length nodes)
+            _ -> "full " ++ show (length nodes)
+      pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners, summary)
+
+    summaryKey ms = mkNodeKey (ModuleNode [] (ModuleNodeCompile ms))
+
+    acyclic (AcyclicSCC InstantiationNode{}) = Nothing
+    acyclic (AcyclicSCC n) = Just n
+    acyclic (CyclicSCC _) = Nothing
+
+    edges (ModuleNode deps _) = deps
+    edges _ = []
+
+    lift = MaybeT . fmap Just
+
+scanDependencies _ _ _ = pure Nothing
+
+{- Note [Dependency scan diagnostics]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC emits warnings while it constructs source summaries. Reusing a summary
+would omit its warnings. Record the owning source files, and invalidate their
+summaries on the next request. Buffer warnings until the scan succeeds, then
+emit them in the order GHC reported them. Delegate diagnostics without a known
+source file to the real driver.
+
+GHC emits the rows for a fragment in its own topological order. This order
+can differ from the order for the full graph. Delegate any diagnostics from
+fragment emission so the driver reports them in the regular order. The extra
+parse here only finds CPP inputs. It must not emit a second set of warnings.
+-}
+
+sourceKey :: FilePath -> FilePath -> FilePath
+sourceKey root path = normalise (root </> path)
+
+-- | Get CPP inputs, using rendered rows when they have an unambiguous format.
+collectHeaders ::
+  DynFlags ->
+  Map.Map NodeKey [BS.ByteString] ->
+  [(ModuleGraphNode, GHC.ModSummary)] ->
+  GHC.Ghc [(NodeKey, [FilePath])]
+collectHeaders settings rendered dirty = do
+  context <- GHC.getSession
+  liftIO $ do
+    let quiet _ _ _ _ _ = pure ()
+        logger = pushLogHook quiet (hsc_logger context)
+    sess <- Session <$> newIORef context{hsc_logger = logger}
+    flip reflectGhc sess $ traverse (\(node, ms) -> do
+      let key = mkNodeKey node
+      deps <- case Map.lookup key rendered >>= renderedHeaders settings ms of
+        Just paths -> pure paths
+        Nothing
+          | depIncludeCppDeps settings || xopt LangExt.Cpp (GHC.ms_hspp_opts ms) ->
+              GHC.pm_extra_src_files <$> GHC.parseModule ms
+          | otherwise -> pure []
+      pure (key, deps)) dirty
+
+{- Note [CPP inputs in dependency rows]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In GHC.Driver.MakeFile.processDeps, the first row for a module lists all its
+object targets against the source file. With -include-cpp-deps, each CPP
+input has the same combined targets. Import and boot prerequisites list one
+object target per row. With distinct ways, we can distinguish CPP inputs by
+matching the first row's target list. These are paths for the same files:
+the emitter normalises them and makes them relative to the working directory
+where possible.
+
+For one way, we cannot distinguish the two kinds of row. Use GHC.parseModule
+for that case, for literate inputs, and for paths that require decoding or
+unescaping. When -include-cpp-deps is off, the rows do not contain the CPP
+inputs, so use the existing parser path for CPP modules.
+-}
+
+-- | Recover simple CPP prerequisites from GHC's multi-way output.
+renderedHeaders :: DynFlags -> GHC.ModSummary -> [BS.ByteString] -> Maybe [FilePath]
+renderedHeaders settings ms (source : rest) = do
+  guard (depIncludeCppDeps settings)
+  guard (Set.size (Set.fromList (depSuffixes settings)) >= 2)
+  guard (not (any (`isSuffixOf` msHsFilePath ms) [".lhs", ".lhs-boot"]))
+  let delimiter = BS8.pack " : "
+      (targets, sourceDependency) = BS.breakSubstring delimiter source
+      prefix = targets <> delimiter
+      headers = [path | row <- rest, Just path <- [BS.stripPrefix prefix row]]
+  guard (not (BS.null sourceDependency) && not (BS8.elem '\\' targets))
+  traverse simplePath headers
+  where
+    simplePath raw = BS8.unpack raw <$ guard (not (BS.null raw) && BS8.all plain raw)
+    plain c = isAscii c && not (isSpace c) && c /= '\\'
+renderedHeaders _ _ [] = Nothing
+
+-- | Match the initial source row emitted by GHC for this module.
+firstRow :: FilePath -> DynFlags -> GHC.ModSummary -> String
+firstRow root settings ms =
+  unwords (map prepare objects) ++ " : " ++ prepare (makeRelative root (msHsFilePath ms))
+  where
+    prepare = escapeSpaces . reslash Forwards . normalise
+    (base, extension) = splitExtension (msObjFilePath ms)
+    objects = [base <.> (suffix ++ drop 1 extension) | suffix <- depSuffixes settings]
+
+-- | Let GHC render only the requested modules into a private Makefile.
+renderRows ::
+  DynFlags -> GHC.ModuleGraph -> [(NodeKey, BS.ByteString)] ->
+  GHC.Ghc (Map.Map NodeKey [BS.ByteString])
+renderRows settings fragment owners = do
+  context <- GHC.getSession
+  liftIO $ withSystemTempDirectory "ghc-dependency-rows." $ \dir -> do
+    let path = dir </> "fragment.mk"
+    sess <- Session <$> newIORef context
+    reflectGhc (doMkDependModuleGraph settings{depMakefile = path} fragment) sess
+    output <- BS8.lines <$> BS.readFile path
+    case output of
+      marker : rest | marker == startMarker
+        , (body, [end]) <- break (== endMarker) rest
+        , end == endMarker
+        , Just rows <- splitRows owners body -> pure (Map.fromList rows)
+      _ -> fail "Cannot partition GHC dependency rows"
+
+-- | Split a fragment at the standard source row for each module in emitter order.
+splitRows ::
+  [(NodeKey, BS.ByteString)] -> [BS.ByteString] ->
+  Maybe [(NodeKey, [BS.ByteString])]
+splitRows [] [] = Just []
+splitRows ((key, start) : owners) (line : rest)
+  | line == start = do
+      let (body, remaining) = case owners of
+            [] -> (rest, [])
+            (_, next) : _ -> break (== next) rest
+      ((key, line : body) :) <$> splitRows owners remaining
+splitRows _ _ = Nothing
+
+startMarker, endMarker :: BS.ByteString
+startMarker = BS8.pack "# DO NOT DELETE: Beginning of Haskell dependencies"
+endMarker = BS8.pack "# DO NOT DELETE: End of Haskell dependencies"
+
+-- | Replace the generated interval and retain the original Makefile as GHC's backup.
+installRows :: FilePath -> [BS.ByteString] -> IO ()
+installRows path rows = do
+  exists <- doesFileExist path
+  old <- if exists then BS.readFile path else pure BS.empty
+  let (prefix, markerAndBody) = break (== startMarker) (BS8.lines old)
+      onlyTail = BS8.unlines [endMarker]
+      suffix = case markerAndBody of
+        [] -> BS.empty
+        _ : rest -> case break (== endMarker) rest of
+          (_, []) -> BS.empty
+          (_, _ : trailer) ->
+            let trailerBytes = BS8.unlines trailer
+            in if BS8.isSuffixOf (BS8.pack "\n") old || BS.null trailerBytes
+                 then trailerBytes
+                 else BS.init trailerBytes
+      new = BS.concat [BS8.unlines (prefix ++ (startMarker : rows)), onlyTail, suffix]
+  bracket
+    (openBinaryTempFileWithDefaultPermissions (takeDirectory path) ".ghc-dependency.tmp")
+    (\(staged, handle) -> do
+      _ <- tryIOError (hClose handle)
+      _ <- tryIOError (removeFile staged)
+      pure ())
+    \(staged, handle) -> do
+      BS.hPut handle new
+      hClose handle
+      -- System.Directory.copyFile already stages its destination beside it,
+      -- copies the source permissions and atomically renames the result.
+      if exists then copyFile path (path ++ ".bak") else pure ()
+      renameFile staged path
+
+#else
+
+-- | Placeholder for GHC releases without the supported dependency emitter API.
+data DependencyScanner = DependencyScanner
+
+-- | Construct a scanner that delegates to a regular GHC process.
+newDependencyScanner :: Maybe FilePath -> IO DependencyScanner
+newDependencyScanner _ = pure DependencyScanner
+
+-- | Delegate dependency requests on unsupported compiler releases.
+scanDependencies :: DependencyScanner -> Logger -> [String] -> IO (Maybe String)
+scanDependencies _ _ _ = pure Nothing
+
+#endif

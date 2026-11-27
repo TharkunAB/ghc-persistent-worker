@@ -52,6 +52,11 @@ library
     CliWorker.Compiler
     CliWorker.Daemon
 
+  other-modules:
+    CliWorker.DependencyInputs
+    CliWorker.DependencyPackages
+    CliWorker.DependencyScan
+
   build-depends:
     base >=4.20 && <5,
     bytestring,

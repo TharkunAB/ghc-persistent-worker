@@ -1,0 +1,376 @@
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | File and toolchain inputs to a cached Makefile dependency scan.
+#if __GLASGOW_HASKELL__ == 1001
+module CliWorker.DependencyInputs (DependencyInputs, refreshDependencyInputs, changedDependencyInputs, discoveredInputsPredateScan) where
+#else
+module CliWorker.DependencyInputs () where
+#endif
+
+#if __GLASGOW_HASKELL__ == 1001
+import CliWorker.DependencyPackages (packageInputs)
+import Control.Exception (try)
+import Control.Monad (guard)
+import Data.ByteString.Char8 qualified as BS
+import Data.Char (toLower)
+import Data.List (isPrefixOf, isSuffixOf, stripPrefix)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes, isJust, maybeToList)
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Data.Time.Clock.POSIX (POSIXTime)
+import GHC.Driver.IncludeSpecs (flattenIncludes)
+import GHC.Driver.Session (
+  DynFlags (..),
+  PackageDBFlag (..),
+  PkgDbRef (..),
+  globalPackageDatabasePath,
+  pgm_L,
+  pgm_P,
+  showOpt,
+  topDir,
+ )
+import System.Directory (canonicalizePath, findExecutable)
+import System.Environment (lookupEnv)
+import System.Exit (ExitCode (ExitSuccess))
+import System.FilePath (isAbsolute, normalise, takeDirectory, (</>))
+import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.OsPath (decodeFS)
+import System.Posix.Files (
+  deviceID,
+  fileID,
+  fileSize,
+  getFileStatus,
+  isRegularFile,
+  modificationTimeHiRes,
+  statusChangeTimeHiRes,
+ )
+import System.Process (readProcessWithExitCode)
+
+-- | Reusable inputs for one dependency-scan configuration. Failed validation
+-- for a source or header affects only modules whose CPP consumes that file.
+data DependencyInputs = DependencyInputs
+  [String]
+  [(FilePath, FileStamp)]
+  (Map.Map FilePath (Maybe [(FilePath, FileStamp)]))
+  (Map.Map FilePath FilePlan)
+  deriving stock (Eq)
+
+data FileStamp = Missing | Present POSIXTime String
+  deriving stock (Eq)
+
+-- | Content-derived candidate paths, retained only for the last scanned files.
+-- The candidates themselves are inspected even when the owning file is unchanged.
+data FilePlan = FilePlan (Maybe FileStamp) (Maybe [FilePath])
+  deriving stock (Eq)
+
+-- | Check files that had no stamp before GHC read them. A whole-second
+-- timestamp must precede the second in which the scan started.
+discoveredInputsPredateScan :: POSIXTime -> DependencyInputs -> DependencyInputs -> Bool
+discoveredInputsPredateScan started (DependencyInputs _ _ _ before) (DependencyInputs _ _ _ after) =
+  all predates (Map.difference after before)
+  where
+    predates (FilePlan (Just (Present changed _)) _)
+      | changed == fromInteger (floor changed) = floor changed < (floor started :: Integer)
+      | otherwise = changed < started
+    predates _ = False
+
+-- | Return source and header keys whose stamps changed. A global change
+-- (for example, a package registration) invalidates the whole graph.
+changedDependencyInputs :: DependencyInputs -> DependencyInputs -> Maybe (Set FilePath)
+changedDependencyInputs (DependencyInputs args files previous _) (DependencyInputs args' files' current _)
+  | args /= args' || files /= files' = Nothing
+  | otherwise =
+      Just $
+        Set.filter changed (Map.keysSet previous `Set.union` Map.keysSet current)
+  where
+    changed path = case (Map.lookup path previous, Map.lookup path current) of
+      (Just (Just old), Just (Just new)) -> old /= new
+      _ -> True
+
+-- | Snapshot the inputs that GHC's source hashes cannot validate. Unchanged
+-- files reuse the previous scan's include queries, including absent candidates.
+-- The caller supplies the active package include paths and actual CPP inputs.
+refreshDependencyInputs ::
+  Maybe DependencyInputs ->
+  FilePath ->
+  [String] ->
+  DynFlags ->
+  [FilePath] ->
+  [FilePath] ->
+  [FilePath] ->
+  IO (Maybe DependencyInputs)
+refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs =
+  either (const Nothing) id <$> try @IOError readInputs
+  where
+    absolute name
+      | isAbsolute name = normalise name
+      | otherwise = normalise (cwd </> name)
+
+    readInputs
+      | not (safeRequest argv dflags) = pure Nothing
+      | otherwise = do
+          env <- mapM lookupEnv compilerEnvironment
+          extraPackagePath <- lookupEnv "GHC_PACKAGE_PATH"
+          compiler <- readCppConfig dflags
+          packageFiles <- packageInputs cwd dflags
+          packageDbs <- traverse decodeFS [db | PackageDB (PkgDbPath db) <- packageDBFlags dflags]
+          unlit <- unlitInputs dflags sources
+          case (extraPackagePath, compiler, cppFlagIncludes (cppArguments argv), packageFiles, unlit) of
+            (Nothing, Just (toolFiles, systemIncludes), Just forcedIncludes, Just packagePaths, Just unlitPaths) -> do
+              let includeRoots =
+                    unique $
+                      map absolute
+                        (flattenIncludes (includePaths dflags) ++ packageIncludes ++ systemIncludes)
+                  candidates file = map absolute (candidatePaths includeRoots (Just cwd) file)
+                  allInputs =
+                    unique ((,False) . normalise <$> sources) ++
+                    unique ((,True) . normalise <$> cppInputs)
+                  configFiles =
+                    [ topDir dflags </> "settings"
+                    , topDir dflags </> "targets" </> "default.target"
+                    , globalPackageDatabasePath dflags </> "package.cache"
+                    ]
+                      ++ maybeToList (ghcVersionFile dflags)
+                      ++ toolFiles ++ packagePaths ++ unlitPaths
+                      ++ [db </> "package.cache" | db <- packageDbs]
+                      ++ concatMap candidates ("ghcversion.h" : "stdc-predef.h" : forcedIncludes)
+                  identity = cwd : argv ++ map show env ++ includeRoots
+              tracked <- stamps (map absolute configFiles)
+              case tracked of
+                Nothing -> pure Nothing
+                Just flagsStamp -> do
+                  let cachedPlans = case prior of
+                        Just (DependencyInputs oldIdentity oldFlags _ plans)
+                          | oldIdentity == identity && oldFlags == flagsStamp -> plans
+                        _ -> Map.empty
+                  files <- mapM (readOne includeRoots cachedPlans) allInputs
+                  pure $ do
+                    results <- sequenceA files
+                    let (observations, plans) = unzip results
+                    pure (DependencyInputs identity flagsStamp
+                            (Map.fromList observations) (Map.fromList plans))
+            _ -> pure Nothing
+
+    readOne includeRoots cachedPlans (file, isHeader) = do
+      let fullPath = absolute file
+      fileStamp <- stamp fullPath
+      plan <- case Map.lookup fullPath cachedPlans of
+        Just existing@(FilePlan oldStamp _)
+          | fileStamp == oldStamp -> pure (Just existing)
+        _ -> readPlan includeRoots fullPath fileStamp
+      case plan of
+        Nothing -> pure Nothing
+        Just filePlan@(FilePlan _ pathPlan) -> do
+          let watched = if isHeader then (fullPath :) <$> pathPlan else pathPlan
+          paths <- maybe (pure Nothing) stamps watched
+          pure (Just ((file, paths), (fullPath, filePlan)))
+
+    readPlan includeRoots fullPath fileStamp = case fileStamp of
+      Just original@Present{} -> do
+        contents <- tryIOError (BS.readFile fullPath)
+        case contents of
+          Right bytes -> do
+            after <- stamp fullPath
+            if after /= Just original || hasUnsupportedPragma bytes
+              then pure Nothing
+              else do
+                paths <- mapM (resolvePaths includeRoots fullPath) (scanIncludes bytes)
+                pure (Just (FilePlan fileStamp paths))
+          Left _ -> pure (Just (FilePlan fileStamp Nothing))
+      _ -> pure (Just (FilePlan fileStamp Nothing))
+
+    resolvePaths includeRoots fullPath directives = do
+      let (quoted, angled) = partitionIncludes directives
+      quoteRoots <- case quoted of
+        [] -> pure []
+        _ -> do
+          canon <- canonicalizePath fullPath
+          pure [takeDirectory fullPath, takeDirectory canon]
+      pure $
+        concatMap (candidatePaths (quoteRoots ++ includeRoots) Nothing) quoted ++
+        concatMap (candidatePaths includeRoots Nothing) angled
+
+-- | Keep argument and environment identity in addition to probing paths.
+-- Work with the user's request cwd, not a separately redirected -working-dir.
+safeRequest :: [String] -> DynFlags -> Bool
+safeRequest args dflags =
+  not (isJust (workingDirectory dflags))
+    && not (any unsupportedFlag args)
+
+unsupportedFlag :: String -> Bool
+unsupportedFlag arg =
+  any (`isPrefixOf` arg)
+    ["-F", "-fplugin", "-plugin-package", "-pgm", "-optF", "-working-dir"]
+
+compilerEnvironment :: [String]
+compilerEnvironment =
+  ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "CPATH", "C_INCLUDE_PATH",
+   "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+   "SDKROOT", "GHC_ENVIRONMENT", "GHC_PACKAGE_PATH", "SOURCE_DATE_EPOCH"]
+
+unlitInputs :: DynFlags -> [FilePath] -> IO (Maybe [FilePath])
+unlitInputs dflags sources
+  | any (\file -> any (`isSuffixOf` file) [".lhs", ".lhs-boot"]) sources =
+      fmap pure <$> findExecutable (pgm_L dflags)
+  | otherwise = pure (Just [])
+
+-- | Probe GCC's default include roots, front end and specs. Unsupported
+-- preprocessors and nonstandard configured tool arguments use a cold scan.
+readCppConfig :: DynFlags -> IO (Maybe ([FilePath], [FilePath]))
+readCppConfig dflags = do
+  let (prog, flags) = pgm_P dflags
+      opts = map showOpt flags
+  mbPath <- findExecutable prog
+  case mbPath of
+    Just path
+      | "-E" `elem` opts
+      , all (`elem` ["-E", "-undef", "-traditional", "-traditional-cpp"]) opts -> do
+          let run = readProcessWithExitCode path
+          (status, _, logText) <- run (opts ++ ["-x", "c", "-v", "/dev/null"]) ""
+          (ccStatus, cc1, _) <- run ["-print-prog-name=cc1"] ""
+          (specStatus, specs, _) <- run ["-print-file-name=specs"] ""
+          pure $ do
+            guard (all (== ExitSuccess) [status, ccStatus, specStatus])
+            dirs <- includeSearchPaths (lines logText)
+            ccPath <- singleLine cc1
+            specsPath <- singleLine specs
+            guard (isAbsolute ccPath && (specsPath == "specs" || isAbsolute specsPath))
+            let tools = path : ccPath : [specsPath | specsPath /= "specs"]
+            pure (tools, dirs)
+    _ -> pure Nothing
+  where
+    singleLine value = case lines value of
+      [line] -> Just line
+      _ -> Nothing
+
+includeSearchPaths :: [String] -> Maybe [FilePath]
+includeSearchPaths output =
+  case dropWhile (/= "#include <...> search starts here:") output of
+    [] -> Nothing
+    _ : paths ->
+      case break (== "End of search list.") paths of
+        (rows, _ : _) -> traverse path rows
+        _ -> Nothing
+  where
+    path row = do
+      name <- stripPrefix " " row
+      guard (isAbsolute name)
+      pure name
+
+cppArguments :: [String] -> [String]
+cppArguments [] = []
+cppArguments ("-optP" : value : rest) = value : cppArguments rest
+cppArguments (arg : rest) =
+  maybe id (:) (stripPrefix "-optP" arg) (cppArguments rest)
+
+cppFlagIncludes :: [String] -> Maybe [FilePath]
+cppFlagIncludes [] = Just []
+cppFlagIncludes ("-include" : path : rest) =
+  (path :) <$> cppFlagIncludes rest
+cppFlagIncludes (arg : rest)
+  | any (`isPrefixOf` arg) ["-D", "-U"], length arg > 2 = cppFlagIncludes rest
+  | otherwise = Nothing
+
+-- | Detect directives whose dependencies cannot be proved from literal
+-- include names. This is deliberately conservative about alternate spellings
+-- of directives or per-module tool overrides.
+scanIncludes :: BS.ByteString -> Maybe [Include]
+scanIncludes bytes
+  | any (`BS.isInfixOf` bytes) unsafeSyntax || BS.elem '\r' bytes = Nothing
+  | otherwise = catMaybes <$> traverse readDirective (BS.lines (joinCppLines bytes))
+  where
+    unsafeSyntax =
+      ["__has_include", "__has_embed", "__DATE__", "__TIME__", "__TIMESTAMP__",
+       "??/", "??=", "%:"]
+
+hasUnsupportedPragma :: BS.ByteString -> Bool
+hasUnsupportedPragma bytes =
+  case BS.breakSubstring "{-#" bytes of
+    (_, rest)
+      | BS.null rest -> False
+      | otherwise ->
+          let content = BS.drop 3 rest
+              (pragma, _) = BS.breakSubstring "#-}" content
+          in unsupportedOptions pragma || hasUnsupportedPragma content
+  where
+    unsupportedOptions pragma =
+      case BS.words pragma of
+        directive : _
+          | BS.map toLower directive `elem` ["options", "options_ghc"] ->
+              any (`BS.isInfixOf` pragma)
+                ["-pgm", "-optP", "-optF", "-fplugin", "-plugin-package",
+                 "-working-dir", "-F", "-I"]
+        _ -> False
+
+joinCppLines :: BS.ByteString -> BS.ByteString
+joinCppLines = BS.concat . go
+  where
+    go bytes = case BS.breakSubstring "\\\n" bytes of
+      (before, rest)
+        | BS.null rest -> [before]
+        | otherwise -> before : go (BS.drop 2 rest)
+
+data Include = Quoted FilePath | Angled FilePath
+
+readDirective :: BS.ByteString -> Maybe (Maybe Include)
+readDirective line =
+  case BS.uncons (BS.dropWhile horizontalSpace line) of
+    Just ('#', rest) ->
+      let (op, content) = BS.span (\c -> not (horizontalSpace c) && c /= '"' && c /= '<')
+                          (BS.dropWhile horizontalSpace rest)
+      in case op of
+           "include" -> Just <$> readInclude content
+           "include_next" -> Nothing
+           "import" -> Nothing
+           "embed" -> Nothing
+           _ | BS.isInfixOf "/*" op -> Nothing
+             | otherwise -> Just Nothing
+    _ -> Just Nothing
+
+readInclude :: BS.ByteString -> Maybe Include
+readInclude value = do
+  (delimiter, rest) <- BS.uncons (BS.dropWhile horizontalSpace value)
+  let ending = if delimiter == '"' then '"' else '>'
+      (name, end) = BS.break (== ending) rest
+  guard (delimiter == '"' || delimiter == '<')
+  guard (not (BS.null name) && not (BS.null end) && BS.all validCharacter name)
+  pure ((if delimiter == '"' then Quoted else Angled) (BS.unpack name))
+  where
+    validCharacter c = c >= '!' && c <= '~' && c /= '\\'
+
+horizontalSpace :: Char -> Bool
+horizontalSpace c = c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f'
+
+partitionIncludes :: [Include] -> ([FilePath], [FilePath])
+partitionIncludes = foldr step ([], [])
+  where
+    step (Quoted path) (quoted, angled) = (path : quoted, angled)
+    step (Angled path) (quoted, angled) = (quoted, path : angled)
+
+candidatePaths :: [FilePath] -> Maybe FilePath -> FilePath -> [FilePath]
+candidatePaths roots local path
+  | isAbsolute path = [path]
+  | otherwise = map (</> path) (maybe roots (: roots) local)
+
+stamps :: [FilePath] -> IO (Maybe [(FilePath, FileStamp)])
+stamps paths =
+  fmap sequenceA $ mapM (\path -> fmap (path,) <$> stamp path) (unique paths)
+
+stamp :: FilePath -> IO (Maybe FileStamp)
+stamp path = do
+  result <- tryIOError (getFileStatus path)
+  pure $ case result of
+    Left err | isDoesNotExistError err -> Just Missing
+    Left _ -> Nothing
+    Right st
+      | isRegularFile st ->
+          Just $ Present (statusChangeTimeHiRes st) $
+            show (deviceID st, fileID st, fileSize st, modificationTimeHiRes st)
+      | otherwise -> Nothing
+
+unique :: Ord a => [a] -> [a]
+unique = Set.toList . Set.fromList
+
+#endif
