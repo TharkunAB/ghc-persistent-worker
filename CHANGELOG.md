@@ -2,6 +2,14 @@
 
 ## 2026-11-27
 
+- Skip parsing in the Makefile emitter for modules with a validated
+  empty CPP dependency certificate. GHC reads the dependency flag from
+  each module summary, so the worker clears it on the certified copies
+  sent to the emitter. On a 943-module Stage0 scan with a populated disk
+  cache, the restart median fell from 11.42 s to 7.08 s across four
+  alternating pairs. Each restart reused 835 certificates, and all
+  dependency files, backups and diagnostics matched ordinary GHC.
+
 - Qualify a private check-only CPP handoff to fresh GHC. The original and
   edited `GHC.Utils.Misc` states and their unchanged repeats matched
   ordinary GHC diagnostics and all 24 artifact comparisons. CPP ran

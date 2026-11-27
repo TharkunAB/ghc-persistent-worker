@@ -232,8 +232,8 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
           -- Rendering and assembly must use the same row reuse decision.
           plannedRows = [(node, ms, reuse node ms) | (node, ms) <- nodes]
           dirty = [(node, ms) | (node, ms, Nothing) <- plannedRows]
-          render flags requested = do
-            let fragment = mkModuleGraph (map fst requested)
+          render prepare flags requested = do
+            let fragment = mkModuleGraph (map (prepare . fst) requested)
                 order = [ (mkNodeKey node, start)
                         | AcyclicSCC node <- GHC.topSortModuleGraph False fragment Nothing
                         , Just start <- [Map.lookup (mkNodeKey node) starts] ]
@@ -263,8 +263,8 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
             Nothing -> Map.empty
           cachedNodes = filter ((`Map.member` hits) . mkNodeKey . fst) dirty
           freshNodes = filter ((`Map.notMember` hits) . mkNodeKey . fst) dirty
-      cachedRows <- render settings{depIncludeCppDeps = False} cachedNodes
-      freshRows <- render settings freshNodes
+      cachedRows <- render withoutCppDeps settings{depIncludeCppDeps = False} cachedNodes
+      freshRows <- render id settings freshNodes
       let newRows = Map.union cachedRows freshRows
       check "bypass: diagnostic from Makefile emitter" =<< liftIO (null <$> readIORef diagnostics)
       headers <- lift (collectHeaders settings freshRows freshNodes)
@@ -312,6 +312,12 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
       pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners currentMarkers, summary ++ case cache of
         Just {} -> " cpp-cache " ++ show (Map.size hits) ++ "/" ++ show (Map.size keys)
         Nothing -> "")
+
+    -- MkDepend can read the CPP dependency flag from each module summary.
+    withoutCppDeps (ModuleNode deps (ModuleNodeCompile summary)) =
+      let flags = (GHC.ms_hspp_opts summary){depIncludeCppDeps = False}
+       in ModuleNode deps (ModuleNodeCompile summary{GHC.ms_hspp_opts = flags})
+    withoutCppDeps node = node
 
     -- MkDepend fixes the interface path for packages with one import directory.
     -- For multiple directories GHC selects the first existing interface. A
