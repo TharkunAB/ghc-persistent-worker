@@ -32,6 +32,11 @@ package configuration before it reuses rows. The first scan after a daemon
 restart populates the cache again. Other GHC versions use their ordinary
 dependency scanner.
 
+Hadrian supplies `+RTS -O64M -RTS` on its GHC command line. A dependency scan
+with this block uses a separate daemon started with the same old-generation
+heap setting. A scan with other RTS options or a nonempty `GHCRTS` uses
+the underlying GHC.
+
 Set `GHC_WORKER_TRACE_DEPS=1` to inspect reuse. A `partial 1/4` result means
 that the worker regenerated one of four modules. Source warnings can require
 a module to be checked on every scan. Active package environment files, custom
