@@ -224,7 +224,8 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
           graphSources = Set.fromList [sourceKey root (msHsFilePath ms) | (_, ms) <- nodes]
       check "bypass: diagnostic outside known source files" (warningOwners `Set.isSubsetOf` graphSources)
       liftIO (writeIORef diagnostics [])
-      markerPaths <- liftIO (collectMarkerPaths settings dirty) >>= require "bypass: line markers unavailable"
+      markerInfo <- liftIO (collectMarkerPaths settings dirty) >>= require "bypass: line markers unavailable"
+      let markerPaths = Map.map snd markerInfo
       newMarkers <- liftIO (markerExistence (Set.unions (Map.elems markerPaths)))
       cache <- liftIO $ if depIncludeCppDeps settings && not (null dirty)
         then openCppCache abiHash root libdir args
@@ -233,6 +234,7 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
             Just (_, salt, _) -> Map.fromList
               [(mkNodeKey node, key) | (node, ms) <- dirty
               , sourceKey root (msHsFilePath ms) `Set.notMember` warningOwners
+              , Just (True, _) <- [Map.lookup (mkNodeKey node) markerInfo]
               , Just key <- [emptyCppKey context salt ms]]
             Nothing -> Map.empty
           hits = case cache of
@@ -348,14 +350,15 @@ markerExistence :: Set.Set FilePath -> IO (Map.Map FilePath Bool)
 markerExistence paths =
   Map.fromAscList <$> traverse (\path -> (path,) <$> doesFileExist path) (Set.toAscList paths)
 
--- | Collect LINE paths before GHC filters them by existence. Inspect the
--- preprocessed input so that CPP and Unlit can generate markers.
+-- | Collect LINE paths before GHC filters them by existence. The Boolean
+-- records a marker-free buffer so the disk cache can reuse the same check.
+-- Inspect the preprocessed input because CPP and Unlit can generate markers.
 collectMarkerPaths ::
-  DynFlags -> [(ModuleGraphNode, GHC.ModSummary)] -> IO (Maybe (Map.Map NodeKey (Set.Set FilePath)))
+  DynFlags -> [(ModuleGraphNode, GHC.ModSummary)] -> IO (Maybe (Map.Map NodeKey (Bool, Set.Set FilePath)))
 collectMarkerPaths settings dirty = runMaybeT $ Map.fromList <$> traverse collect dirty
   where
     collect (node, summary)
-      | not (depIncludeCppDeps settings) = pure (mkNodeKey node, Set.empty)
+      | not (depIncludeCppDeps settings) = pure (mkNodeKey node, (False, Set.empty))
       | otherwise = do
           let flags = GHC.ms_hspp_opts summary
               file = GHC.ms_hspp_file summary
@@ -366,13 +369,13 @@ collectMarkerPaths settings dirty = runMaybeT $ Map.fromList <$> traverse collec
                 | otherwise = Parser.parseModule
           buffer <- MaybeT $ either (const Nothing) Just <$> tryIOError
             (maybe (hGetStringBuffer file) pure (GHC.ms_hspp_buf summary))
-          names <- case simpleMarkerNames buffer of
-            Just known -> pure known
+          (markerFree, names) <- case simpleMarkerNames buffer of
+            Just known -> pure (null known, known)
             Nothing -> do
               let location = mkRealSrcLoc (mkFastString file) 1 1
               MaybeT $ pure $ case unP selector (initParserState (initParserOpts flags) buffer location) of
                 PFailed _ -> Nothing
-                POk state _ -> Just (map unpackFS (srcfiles state))
+                POk state _ -> Just (False, map unpackFS (srcfiles state))
           let paths = Set.fromList
                 [ path
                 | name <- names
@@ -382,12 +385,13 @@ collectMarkerPaths settings dirty = runMaybeT $ Map.fromList <$> traverse collec
                 , Just path /= source
                 , not (tmp `isPrefixOf` path)
                 ]
-          pure (mkNodeKey node, paths)
+          pure (mkNodeKey node, (markerFree, paths))
 
 -- | Return a superset of paths for plain GNU CPP markers. The full parser
 -- handles Haskell LINE pragmas and every other beginning-of-line hash.
 simpleMarkerNames :: StringBuffer -> Maybe [FilePath]
 simpleMarkerNames buffer@StringBuffer{buf, cur, len}
+  | not (BS.isValidUtf8 contents) = Nothing
   | pragma contents = Nothing
   | any (`BS.isInfixOf` contents) (map BS8.pack ["\r#", "\f#"]) = Nothing
   | otherwise = markers contents
@@ -405,8 +409,14 @@ simpleMarkerNames buffer@StringBuffer{buf, cur, len}
     markers bytes = case BS8.uncons bytes of
       Just ('#', body) -> do
         let (line, rest) = BS8.break (== '\n') body
-        name <- gnuName line
-        (name :) <$> markers (BS8.drop 1 rest)
+            next = BS8.drop 1 rest
+        -- GHC's line_prag1 lexer requires a quoted filename on this
+        -- line. The UTF-8 check above excludes non-canonical quotes.
+        if not (BS8.elem '"' line)
+          then markers next
+          else do
+            name <- gnuName line
+            (name :) <$> markers next
       _ -> case BS8.breakSubstring (BS8.pack "\n#") bytes of
         (_, rest) | BS8.null rest -> Just []
         (_, rest) -> markers (BS8.drop 1 rest)
@@ -512,7 +522,7 @@ writeCppCache path certified previous = do
         (\(temp, handle) -> BS.hPut handle bytes >> hClose handle >> renameFile temp path)
     pure ()
 
--- | Identify an ordinary marker-free buffer and its effective parser context.
+-- | Key an ordinary buffer already checked for markers by collectMarkerPaths.
 emptyCppKey :: HscEnv -> Fingerprint -> GHC.ModSummary -> Maybe BS.ByteString
 emptyCppKey context salt summary = do
   let flags = GHC.ms_hspp_opts summary
@@ -528,8 +538,7 @@ emptyCppKey context salt summary = do
   case GHC.ms_parsed_mod summary of
     Just _ -> Nothing
     Nothing -> pure ()
-  buffer@StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
-  [] <- simpleMarkerNames buffer
+  StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
   let bytes = fromForeignPtr buf cur (len - cur)
   pure $ BS8.pack $ show $ fingerprintString $ show
     ( salt, path, GHC.ms_hs_hash summary, fingerprintByteString bytes, extensions

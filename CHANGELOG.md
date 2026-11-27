@@ -2,6 +2,10 @@
 
 ## 2026-11-27
 
+- Check an ordinary module's line markers once during a dependency scan.
+  Hash lines without a quoted filename, including issue references in
+  comments, can qualify for the opt-in restart cache.
+
 - Activate `fa68e89` for the local GHC 10 Stage0 and Stage1 development
   workers. Set `GHC_WORKER_STAGE0_BOOTSTRAP` during a Stage0 worker build
   to link the GHC API archive that the target compiler uses. The release
