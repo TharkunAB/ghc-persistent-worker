@@ -2,6 +2,14 @@
 
 ## 2026-11-27
 
+- Activate `928ff33` for Stage0 and Stage1 to apply the source/header
+  validation fix. On the 956-module import edit, the previous and new
+  workers took 0.739 and 0.679 s at Stage0 and 0.697 and 0.711 s at
+  Stage1. The corresponding ordinary GHC medians were 16.462 and
+  34.257 s. Four alternating pairs per stage showed mixed timing changes
+  between worker versions. Both releases matched stock output and
+  diagnostics during role changes and repeated scans.
+
 - Validate dependency inputs separately when a Haskell source also serves
   as a CPP header. If an unchanged file becomes a header, the worker now
   applies the header pragma check and watches the header itself. Both roles
