@@ -131,6 +131,25 @@ HS
       check_trace partial removed.trace
       cmp missing-dependencies deps
 
+      # GHC also accepts a noncanonical UTF-8 encoding of the opening brace.
+      # Both a resident worker and a restarted worker must see a new LINE target.
+      (
+        printf 'module Smoke where\n\301\273-# LINE 8 "late.inc" #-}\nx = ()\n' > Smoke.hs
+        mkdir -m 700 "$smoke/cpp-cache"
+        export GHC_WORKER_CPP_CACHE="$smoke/cpp-cache"
+        export GHC_WORKER_SOCKET_DIR="$smoke/invalid-utf8"
+        "$release/ghc" "${scan_flags[@]}"
+        "$real_ghc" "${scan_flags[@]}"
+        if grep -Fq 'late.inc' deps; then exit 1; fi
+        touch late.inc
+        "$real_ghc" "${scan_flags[@]}"
+        grep -Fq 'late.inc' deps
+        mv deps stock-late
+        "$release/ghc" "${scan_flags[@]}"
+        cmp stock-late deps
+        GHC_WORKER_SOCKET_DIR="$smoke/invalid-restart" "$release/ghc" "${scan_flags[@]}"
+        cmp stock-late deps
+      ) >&2
     fi
 
     # Check a home instance in a second one-shot request.

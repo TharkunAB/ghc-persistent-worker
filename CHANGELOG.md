@@ -2,6 +2,9 @@
 
 ## 2026-11-27
 
+- Use GHC's parser for noncanonical UTF-8 before caching dependency
+  information. A file named by an encoded line marker now appears in the
+  Makefile when it is created after a previous scan.
 - Check an ordinary module's line markers once during a dependency scan.
   Hash lines without a quoted filename, including issue references in
   comments, can qualify for the opt-in restart cache.
