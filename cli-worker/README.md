@@ -62,7 +62,9 @@ user-owned directory with mode `0700`. Use a trusted path. The worker
 runs normal preprocessing and verifies the current buffer and selected
 header paths before reuse. The worker uses stock parsing for ineligible
 inputs and leaves invalid cache files intact. This option is off by
-default and independent of the empty CPP cache.
+default and independent of the empty CPP cache. The positive cache uses
+`positive-cpp-v3.cache`. When the store reaches 1 MiB, a write gives the
+current scan's records priority. An older store uses a separate file.
 
 Single-module compilation uses a new daemon when the ordered database stack
 or a package registration changes. The wrapper checks the default user

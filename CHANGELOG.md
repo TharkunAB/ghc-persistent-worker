@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Activate worker `3c6ed41` on shared Stage0 GHC 10.1.20261127
+  (`cafe7121a8e6`). After a request against a nearly full positive CPP
+  store, the median 943-module restart took 4.981 s versus 7.871 s on
+  `8a03b68` across four alternating pairs. Stock took 14.969 s at the
+  median of two runs. First requests took 7.924 s versus 7.773 s.
+  Normal populated-store controls took 5.479 s versus 5.575 s across
+  two pairs. Outputs matched stock in every run. Use the opt-in
+  version-3 cache for capacity recovery and concurrent writes.
+
 - Keep accepting positive CPP dependency records when the disk store
   reaches 1 MiB. The version-3 format retains current scan records
   first and merges concurrent writes under a lock. Hits leave the
