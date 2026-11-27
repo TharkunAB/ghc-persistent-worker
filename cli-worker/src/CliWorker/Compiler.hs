@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE GADTs #-}
 
 -- | Persistent GHC session state and single-module @-c@ compilation driver.
 module CliWorker.Compiler (
@@ -72,7 +73,16 @@ import GHC.Driver.Main (initHscEnv)
 import GHC.Driver.Monad (Session (Session), unGhc)
 import GHC.Driver.Phases (StopPhase (NoStop))
 import GHC.Driver.Pipeline (oneShot)
-import GHC.Driver.Session (updatePlatformConstants, ways)
+import GHC.Driver.Session (isNoLink, updatePlatformConstants, ways)
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+import GHC.Data.EnumSet qualified as EnumSet
+import GHC.Driver.Hooks (runPhaseHook)
+import GHC.Driver.Pipeline.Execute (runPhase)
+import GHC.Driver.Pipeline.Phases (PhaseHook (..), TPhase (..))
+import GHC.Driver.Session (xopt)
+import GHC.LanguageExtensions qualified as LangExt
+import GHC.Unit.Module.Status (HscRecompStatus (..))
+#endif
 import GHC.Platform.Constants (PlatformConstants)
 import GHC.Runtime.Interpreter.Types (Interp)
 import GHC.Settings.Config (cBooterVersion, cProjectVersion, cStage)
@@ -117,6 +127,7 @@ import GHC.Utils.TmpFs (TmpFs, cleanTempDirs, cleanTempFiles, initTmpFs)
 import System.Directory (setCurrentDirectory)
 import System.Environment (getEnvironment, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
+import System.FilePath (takeExtension)
 import System.IO (Handle, hFlush, hPutStr, hPutStrLn)
 import System.Posix.Env qualified as PosixEnv
 
@@ -512,6 +523,65 @@ compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
           runCompile ws reqCwd reqEnv reqArgs outH errH logger0 tmpfs
     pure CompileResponse {respExitCode = exitCode, respStdout, respStderr}
 
+{- Note [Check-only compilation]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The worker runs GHC's recompilation check with fresh request state.
+An up-to-date module still needs GHC's normal one-shot postprocessing.
+For example, GHC can touch the object to satisfy a build system.
+If a later phase is needed, the shim runs the original command with stock
+GHC. Stop before a preprocessor, plugin, or splice can run twice. Discard
+diagnostics from the abandoned check. The stock command emits them again.
+-}
+
+-- | Ask the shim to repeat this request with the configured compiler.
+data CheckRetry = CheckRetry deriving stock (Show)
+
+instance Exception CheckRetry
+
+-- | Check that a request can read its inputs without running user code or tools.
+checkFlags :: DynFlags -> Bool
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+checkFlags flags =
+  verbosity flags <= 1
+    && null (EnumSet.toList (dumpFlags flags))
+    && null (pluginModNames flags)
+    && null (externalPluginSpecs flags)
+    && not (gopt Opt_Pp flags)
+    && not (xopt LangExt.Cpp flags)
+    && not (xopt LangExt.TemplateHaskell flags)
+    && not (xopt LangExt.TemplateHaskellQuotes flags)
+    && not (gopt Opt_ExternalInterpreter flags)
+    && not (gopt Opt_KeepTmpFiles flags)
+    && gopt Opt_KeepHiFiles flags
+    && gopt Opt_KeepOFiles flags
+#else
+checkFlags _ = False
+#endif
+
+-- | Let stock one-shot finish an up-to-date request. Retry any other request
+-- with the command-line driver before typechecking or running external tools.
+checkCompileEnv :: HscEnv -> HscEnv
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+checkCompileEnv env =
+  env {hsc_hooks = (hsc_hooks env) {runPhaseHook = Just (PhaseHook checkPhase)}}
+  where
+    checkPhase :: TPhase a -> IO a
+    checkPhase phase = case phase of
+      T_FileArgs {} -> do
+        result@(flags, _, _) <- runPhase phase
+        unless (checkFlags flags) (throwIO CheckRetry)
+        pure result
+      T_HscRecomp _ effectiveEnv _ _ -> do
+        unless (checkFlags (hsc_dflags effectiveEnv)) (throwIO CheckRetry)
+        result@(_, _, status) <- runPhase phase
+        case status of
+          HscUpToDate {} -> pure result
+          HscRecompNeeded {} -> throwIO CheckRetry
+      _ -> throwIO CheckRetry
+#else
+checkCompileEnv = id
+#endif
+
 runCompile ::
   WorkerState ->
   FilePath ->
@@ -523,7 +593,8 @@ runCompile ::
   TmpFs ->
   IO Int32
 runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
-  let baseEnv = ws.wsBaseEnv
+  let checkOnly = lookup "GHC_WORKER_CHECK_ONLY" envPairs == Just "1"
+      baseEnv = ws.wsBaseEnv
       dflags0 =
         (hsc_dflags baseEnv)
           { ghcMode = OneShot
@@ -557,6 +628,13 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         unless (length srcs == 1) do
           throwIO (UsageError "expected one input file in -c worker")
 
+        when checkOnly do
+          let ordinarySource = case srcs of
+                [(path, Nothing)] -> takeExtension path == ".hs"
+                _ -> False
+          unless (ordinarySource && checkFlags dflags2 && isNoLink (ghcLink dflags2)) $
+            throwIO CheckRetry
+
         (unitState, homeUnit, dflags4) <- ensureCachedUnit ws logger2 cwd envPairs dflags2
 
         reqHpt <- emptyHomePackageTable
@@ -582,6 +660,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
                   }
 
         reqHscEnv0 <- case mbCachedInterp of
+          _ | checkOnly -> pure (checkCompileEnv (seedEnv {hsc_interp = Nothing}))
           Just _ -> pure seedEnv
           Nothing -> do
             sessRef <- newIORef seedEnv
@@ -605,6 +684,9 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
     Left ex
       | Just (SomeAsyncException _) <- fromException ex ->
           throwIO ex
+      -- The shim discards the probe's captured diagnostics before the stock
+      -- driver retries. On success it returns the diagnostics unchanged.
+      | checkOnly -> pure retryWithRealGhc
       | Just ExitSuccess <- fromException ex ->
           pure 0
       | Just (ExitFailure code) <- fromException ex ->

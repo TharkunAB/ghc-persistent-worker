@@ -60,6 +60,22 @@ or a package registration changes. The wrapper checks the default user
 database even when its directory does not exist yet. A `GHC_PACKAGE_PATH`
 override or an active package environment sends the command to stock GHC.
 
+## Incremental recompilation checks
+
+On GHC 10.1, set `GHC_WORKER_CHECK_ONLY=1` to let the daemon check whether
+an ordinary `.hs` file needs recompilation. The daemon uses GHC's own
+one-shot recompilation check and completes an up-to-date request. When an
+object needs recompilation, the shim runs the original command with the
+configured GHC. This also applies to commands that require CPP, Template
+Haskell, a plugin, or a custom preprocessor. The configured GHC produces
+each new object. Use ordinary GHC for final builds.
+
+For Hadrian development builds, set `HADRIAN_COMPILE_CHECK_WORKER` to the
+absolute path of a prepared worker shim that matches the stage compiler.
+The dependency scan option `HADRIAN_DEPENDENCY_WORKER` is independent.
+Release preparation checks an up-to-date module and a source edit before
+it writes `compile_check_only=yes` to the release metadata.
+
 ## Build
 
 Build both executables and a ready-to-use toolchain wrapper directory against any GHC binary:
@@ -152,6 +168,8 @@ scans and does not measure native compilation or memory.
 - `GHC_WORKER_STRICT`: Set to `1` to fail instead of falling back to `real_ghc` on IPC errors.
 - `GHC_WORKER_DEPS_ONLY`: Set to `1` to send `-c` invocations directly to the
   configured GHC. Supported `-M` scans use the worker by default in either mode.
+- `GHC_WORKER_CHECK_ONLY`: Set to `1` to use the daemon for recompilation
+  checks on GHC 10.1. `GHC_WORKER_DEPS_ONLY=1` takes precedence.
 - `GHC_WORKER_TRACE_DEPS`: Set to `1` to report the dependency scan decision.
   Trace lines start with `ghc-worker-deps:` and report `full`, `partial`, `hit`,
   or `bypass`.

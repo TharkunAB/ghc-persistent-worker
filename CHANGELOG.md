@@ -2,6 +2,11 @@
 
 ## 2026-11-27
 
+- Add opt-in check-only compilation on GHC 10.1. The worker completes
+  up-to-date single-file checks. Stock GHC compiles every changed object.
+  Release preparation verifies both paths before advertising the capability
+  to Hadrian.
+
 - Activate `8ad5a4d` for the local GHC 10 Stage0 and Stage1 development
   workers. On a 956-module dependency scan, a warm one-import edit took
   0.582 s versus 10.438 s stock at Stage0 and 0.619 s versus 23.379 s

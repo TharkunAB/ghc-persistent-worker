@@ -166,21 +166,21 @@ data ClassifiedArgs
       }
   deriving stock (Eq, Show)
 
--- | Use the cached Makefile emitter on the GHC API versions it supports.
-supportsDependencyScan :: Bool
+-- | GHC 10.1 supports dependency caching and check-only compilation.
+supportsGhc10Modes :: Bool
 #if __GLASGOW_HASKELL__ == 1001
-supportsDependencyScan = True
+supportsGhc10Modes = True
 #else
-supportsDependencyScan = False
+supportsGhc10Modes = False
 #endif
 
 -- | Compilation modes handled by the worker.
 data WorkerMode = NoMode | SingleCompile | Dependencies
   deriving stock (Eq)
 
--- | Accept the default RTS or Hadrian's exact dependency scan override.
-dependencyRtsArgs :: [String] -> Maybe [String]
-dependencyRtsArgs args = case dropWhile (not . isRtsMarker) args of
+-- | Accept the default RTS or Hadrian's old-generation heap setting.
+workerRtsArgs :: [String] -> Maybe [String]
+workerRtsArgs args = case dropWhile (not . isRtsMarker) args of
   [] -> Just []
   "+RTS" : "-O64M" : "-RTS" : rest
     | not (any isRtsMarker rest) -> Just ["+RTS", "-O64M", "-RTS"]
@@ -201,28 +201,31 @@ runShim = do
     hPutStrLn stderr ("ghc-shim: real_ghc points to ghc-shim itself (" ++ selfCanon ++ ")")
     exitWith (ExitFailure 2)
 
+  checkOnly <- (== Just "1") <$> lookupEnv "GHC_WORKER_CHECK_ONLY"
   expanded <- expandArgs rawArgs 0
   (classified, daemonRtsArgs) <- case expanded of
     Nothing -> execRealGhc realGhc rawArgs
     Just args -> do
       let mode = classifyGhcArgs args
       case mode of
-        InterceptDependencies {} -> do
+        PassthroughToRealGhc -> execRealGhc realGhc rawArgs
+        InterceptSingleCompile {} | not checkOnly -> pure (mode, [])
+        _ -> do
           rtsEnv <- lookupEnv "GHCRTS"
-          case dependencyRtsArgs rawArgs of
+          case workerRtsArgs rawArgs of
             Just rtsArgs
-              | dependencyRtsArgs args == Just rtsArgs
+              | workerRtsArgs args == Just rtsArgs
               , maybe True null rtsEnv ->
                   pure (mode, rtsArgs)
             _ -> execRealGhc realGhc rawArgs
-        _ -> pure (mode, [])
 
   (isScan, daemonArgs, topDirFlag, packageDbs, wayMask, dbMask) <- case classified of
     PassthroughToRealGhc -> execRealGhc realGhc rawArgs
     InterceptSingleCompile {..} -> pure (False, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
     InterceptDependencies {..} -> pure (True, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
   depsOnly <- (== Just "1") <$> lookupEnv "GHC_WORKER_DEPS_ONLY"
-  when (depsOnly && not isScan) (execRealGhc realGhc rawArgs)
+  when (not isScan && (depsOnly || (checkOnly && not supportsGhc10Modes))) $
+    execRealGhc realGhc rawArgs
   eCwd <- tryIOError getCurrentDirectory
   cwd <- case eCwd of
     Left _ -> execRealGhc realGhc rawArgs
@@ -281,7 +284,10 @@ runShim = do
                   (show (baseKey, cwd, sort (filter (scanEnvironmentKey . fst) fullEnv), packageDbs, daemonRtsArgs))
               )
         | otherwise =
-            show (fingerprintString (show (baseKey, sort (filter (compileInheritedEnvKey . fst) fullEnv))))
+            show
+              ( fingerprintString
+                  (show (baseKey, sort (filter (compileInheritedEnvKey . fst) fullEnv), daemonRtsArgs))
+              )
       sockPath = sockDir </> (sockKey ++ ".sock")
 
   idleTimeout <- lookupNonEmptyEnv "GHC_WORKER_IDLE_TIMEOUT" "900"
@@ -336,6 +342,9 @@ runShim = do
           when (trace == Just "1") do
             hPutStrLn stderr "ghc-worker-deps: bypass"
             unlessBSNull respStderr (BS.hPut stderr)
+          execRealGhc realGhc rawArgs
+    Right CompileResponse {respExitCode}
+      | checkOnly && not isScan && respExitCode == retryWithRealGhc ->
           execRealGhc realGhc rawArgs
     Right CompileResponse {respExitCode, respStdout, respStderr} -> do
       unlessBSNull respStdout \bs -> BS.hPut stdout bs >> hFlush stdout
@@ -567,7 +576,7 @@ classifyGhcArgs =
               revDbs
               inputs
               rest
-        | arg == "-M" && mode == NoMode && supportsDependencyScan ->
+        | arg == "-M" && mode == NoMode && supportsGhc10Modes ->
             step False noMoreRts Dependencies mbTop wayMask dbMask revDaemon revDbs inputs rest
         | isForbiddenFlag arg ->
             PassthroughToRealGhc
@@ -923,6 +932,7 @@ scanEnvironmentKey key =
                 , "GHC_WORKER_STRICT"
                 , "GHC_WORKER_IDLE_TIMEOUT"
                 , "GHC_WORKER_DEPS_ONLY"
+                , "GHC_WORKER_CHECK_ONLY"
                 ]
 
 -- | The loader and locale can consume these values before the daemon accepts

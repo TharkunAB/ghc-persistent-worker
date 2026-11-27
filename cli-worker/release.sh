@@ -45,7 +45,7 @@ HS
   (
     cd "$smoke"
     unset GHC_WORKER_REAL_GHC GHC_WORKER_DAEMON GHC_WORKER_LIBDIR
-    unset GHC_WORKER_STRICT GHC_WORKER_DEPS_ONLY GHC_WORKER_TRACE_DEPS GHC_WORKER_CPP_CACHE
+    unset GHC_WORKER_STRICT GHC_WORKER_DEPS_ONLY GHC_WORKER_CHECK_ONLY GHC_WORKER_TRACE_DEPS GHC_WORKER_CPP_CACHE
     unset GHC_ENVIRONMENT GHC_PACKAGE_PATH GHCRTS
     export GHC_WORKER_SOCKET_DIR="$smoke/socket"
     export GHC_WORKER_IDLE_TIMEOUT=15
@@ -180,6 +180,49 @@ HS
       cmp "$module.stock-o" "$module.o"
     done
 
+    if [[ $version == 10.1 || $version == 10.1.* ]]; then
+      # Count calls to the real compiler on the fallback path.
+      mkdir check-worker
+      cp "$release/ghc" "$release/ghc".{daemon,libdir,global-package-db,pkg-subdir} check-worker/
+      export check_stock="$real_ghc" check_log="$smoke/stock-calls"
+      printf '%s\n' "$smoke/record-stock" > check-worker/ghc.real-ghc
+      cat > record-stock <<'SH'
+#!/bin/sh
+echo stock >> "$check_log"
+exec "$check_stock" "$@"
+SH
+      chmod +x record-stock
+      export GHC_WORKER_CHECK_ONLY=1 GHC_WORKER_STRICT=1
+      flags=(-c -package-env - -no-user-package-db -fobject-determinism Check.hs)
+      printf 'module Check where\nvalue :: Int\nvalue = 1\n' > Check.hs
+      "$real_ghc" "${flags[@]}"
+      "$real_ghc" "${flags[@]}" > expected.out 2> expected.err
+      cp -p Check.o initial.o
+      cp -p Check.hi initial.hi
+      check-worker/ghc "${flags[@]}" > check.out 2> check.err
+      cmp expected.out check.out
+      cmp expected.err check.err
+      cmp initial.o Check.o
+      cmp initial.hi Check.hi
+      [[ ! -e $check_log ]]
+      printf 'module Check where\nvalue :: Int\nvalue = 2\n' > Check.hs
+      "$real_ghc" "${flags[@]}" > expected.out 2> expected.err
+      mv Check.o expected.o
+      mv Check.hi expected.hi
+      if cmp -s initial.o expected.o; then
+        echo "The source edit did not change stock GHC's object" >&2
+        exit 1
+      fi
+      mv initial.o Check.o
+      mv initial.hi Check.hi
+      check-worker/ghc "${flags[@]}" > check.out 2> check.err
+      cmp expected.out check.out
+      cmp expected.err check.err
+      cmp expected.o Check.o
+      cmp expected.hi Check.hi
+      [[ $(cat "$check_log") == stock ]]
+      touch compile-check-verified
+    fi
     cp initial-dependencies "$release/smoke-dependencies"
   )
   if [[ $(compiler_digest) != "$compiler_sha256" ]]; then
@@ -191,6 +234,9 @@ HS
     printf 'compiler=%s\nversion=%s\n' "$real_ghc" "$version"
     printf 'libdir=%s\n' "$(cat "$release/ghc.libdir")"
     cat "$release/worker-build-metadata"
+    if [[ -f $smoke/compile-check-verified ]]; then
+      printf 'compile_check_only=yes\n'
+    fi
     printf 'worker_revision=%s\n' "$(git -C "$script_dir" rev-parse HEAD)"
     if [[ -n $(git -C "$script_dir" status --porcelain --untracked-files=normal) ]]; then
       printf 'worker_source_modified=yes\n'
