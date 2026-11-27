@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Qualify a private positive CPP dependency cache with a native GHC
+  API overlay. On the exact 943-module dependency command, four fresh
+  daemon pairs reduced the median from 5.258 s to 4.050 s with the
+  same 835 empty certificates already seeded in both modes. The
+  positive cache reused all 104 CPP dependency lists and skipped
+  104 emitter parse calls. Stock dependency outputs and diagnostics
+  matched, and separate controls covered header edits, shadowing,
+  diagnostics, and corrupt or disabled cache input.
+
 - Activate worker `2baf1e8` on the shared Stage0 GHC 10.1.20261127
   toolchain (executable SHA-256 prefix `cafe7121a8e6`). On the
   943-module command with populated disk caches, fresh daemons took
