@@ -65,10 +65,7 @@ import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
 import System.IO.Error (tryIOError)
 import System.FilePath (makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
 
--- | At most two prepared scans, in most recently used order.
---
--- Each entry retains a compiler environment. Keep just enough entries to
--- reuse alternating scans in one daemon.
+-- | Prepared scans in order of use. See Note [Retaining a large dependency graph].
 data DependencyScanner = DependencyScanner (Maybe FilePath) (IORef [Prepared])
 
 data Prepared = Prepared
@@ -123,9 +120,7 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
   liftIO (writeIORef state $! otherScans)
   result <- MaybeT $ reflectGhc (runMaybeT (scan diagnostics candidate)) sess
     `finally` (cleanTempFiles logger tmpfs >> cleanTempDirs logger tmpfs)
-  liftIO $ writeIORef state $! case otherScans of
-    latest : _ -> [fst result, latest]
-    [] -> [fst result]
+  liftIO $ writeIORef state $! retainScans (fst result) otherScans
   pure (snd result)
   where
     require reason value = MaybeT $ liftIO do
@@ -277,6 +272,27 @@ scanDependencies (DependencyScanner libdir state) logger args@("-M" : options) =
     lift = MaybeT . fmap Just
 
 scanDependencies _ _ _ = pure Nothing
+
+-- | Keep the two most recent scans and at most one larger graph.
+retainScans :: Prepared -> [Prepared] -> [Prepared]
+retainScans newest [] = [newest]
+retainScans newest (recent : older)
+  | first : rest <- older
+  , let largest = foldl' larger first rest
+  , size largest > size newest + size recent = [newest, recent, largest]
+  | otherwise = [newest, recent]
+  where
+    size = Map.size . preparedRows
+    larger a b = if size a >= size b then a else b
+
+{- Note [Retaining a large dependency graph]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Hadrian can scan several small packages after it scans the compiler. Keeping
+only the last two packages makes the next compiler edit rebuild its graph.
+Keep the two most recent scans. Keep an older graph only when it has more
+modules than both recent graphs combined. This bounds the number of retained
+compiler environments at three and leaves two slots for alternating packages.
+-}
 
 {- Note [Dependency scan diagnostics]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
