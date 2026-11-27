@@ -2,6 +2,19 @@
 
 ## 2026-11-27
 
+- Rebuild and activate the Stage1 worker at `2a5a1d0` for the new
+  GHC installation (compiler SHA-256 prefix `aac58b24`). The 956-module
+  import edit took 0.552 s with the worker and 22.294 s with ordinary
+  GHC. Six warm repeats took 0.563 s at the median. Edited and unchanged
+  outputs matched stock. The previous release used a different compiler
+  and GHC library.
+
+  A separate verified Stage0 worker targets the producing checkout. The
+  published Stage0 binary has matching bytes but lacks its settings and
+  development libraries. On the producer, the 956-module import edit
+  took 0.500 s with the worker and 9.595 s with ordinary GHC across four
+  matched pairs. This qualification applies to the producer compiler path.
+
 - Activate `1784b7a` for Stage0 and Stage1. The 956-module import edit
   took 0.556 s with the Stage0 worker and 10.184 s with ordinary GHC.
   At Stage1 the medians were 0.613 s and 23.123 s. The previous workers
