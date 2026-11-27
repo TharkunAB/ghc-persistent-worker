@@ -2,6 +2,16 @@
 
 ## 2026-11-27
 
+- Activate `94c0f01` on shared Stage0 GHC 10.1.20261127
+  (`cafe7121a8e6`). Median first admission on the 943-module command
+  took 5.787 s versus 6.327 s with `7d77754` and 10.646 s with
+  ordinary GHC. The new worker won all four admission pairs. A fresh
+  daemon after admission took 3.964 s versus 4.308 s. Normal populated
+  restarts took 4.422 s versus 5.362 s across two pairs with split
+  results. Pueue 7471 verified that the packaged shim and daemon matched
+  the measured hashes and passed stock fallback and dependency smoke.
+  The opt-in v4 store starts in a separate file.
+
 - Write positive CPP dependency records to a bounded binary v4
   store. Keep the checksum, atomic writer and exact snapshot
   check. The v4 file is separate from v3. On the 943-module
