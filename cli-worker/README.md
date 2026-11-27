@@ -88,6 +88,8 @@ keep all invocations in a build on the same release during a promotion, point
 that build at the versioned directory. Keep release directories and their
 underlying GHC toolchains at their original paths because the worker
 configuration records absolute paths.
+Release metadata also records the SHA-256 digest of the real compiler
+executable. Prepare a new release if you replace its shared libraries.
 
 For a native GHC or RTS change, compare against stock GHC at the same revision
 with matching build settings and inputs. Record latency and peak memory for

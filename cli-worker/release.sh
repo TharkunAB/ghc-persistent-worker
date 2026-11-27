@@ -15,6 +15,19 @@ script_dir=$(realpath "$(dirname "$0")")
 
 if [[ $action == prepare ]]; then
   real_ghc=$(realpath "$input")
+  compiler_digest() {
+    python3 - "$real_ghc" <<'PYHASH'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as compiler:
+    for block in iter(lambda: compiler.read(1024 * 1024), b""):
+        digest.update(block)
+print(digest.hexdigest())
+PYHASH
+  }
+  compiler_sha256=$(compiler_digest)
   version=$("$real_ghc" --numeric-version)
   mkdir -p "$build_root/releases"
   build_root=$(realpath "$build_root")
@@ -118,7 +131,12 @@ HS
 
     cp initial-dependencies "$release/smoke-dependencies"
   )
+  if [[ $(compiler_digest) != "$compiler_sha256" ]]; then
+    echo "Compiler changed while preparing the worker: $real_ghc" >&2
+    exit 1
+  fi
   {
+    printf 'compiler_sha256=%s\n' "$compiler_sha256"
     printf 'compiler=%s\nversion=%s\n' "$real_ghc" "$version"
     printf 'libdir=%s\n' "$(cat "$release/ghc.libdir")"
     printf 'worker_revision=%s\n' "$(git -C "$script_dir" rev-parse HEAD)"

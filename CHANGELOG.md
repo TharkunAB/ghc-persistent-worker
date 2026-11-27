@@ -5,6 +5,8 @@
 - Cache Hadrian dependency scans that pass `+RTS -O64M -RTS`. Start a
   separate daemon with that RTS setting. Previously these scans ran through
   stock GHC on every source edit.
+- Record the real compiler executable's SHA-256 digest in release metadata.
+  Hadrian can check it before using a worker for a particular build stage.
 
 - Run Haskell `-c` requests through GHC's one-shot pipeline and give each
   request fresh interface state. This fixes missing home instances, boot-only
