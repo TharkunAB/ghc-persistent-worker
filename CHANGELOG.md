@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Activate worker `2baf1e8` on the shared Stage0 GHC 10.1.20261127
+  toolchain (executable SHA-256 prefix `cafe7121a8e6`). On the
+  943-module command with populated disk caches, fresh daemons took
+  4.865 s versus 8.322 s with `df96e32` across four alternating pairs.
+  The stock median across the two source states was 7.648 s. The
+  new worker's warm edits took 0.465 s across eight samples. All
+  dependency files, backups and diagnostics matched stock. The
+  installed compile-check and ordinary fallback also passed.
+
 - Skip parsing in the Makefile emitter for modules with a validated
   empty CPP dependency certificate. GHC reads the dependency flag from
   each module summary, so the worker clears it on the certified copies
