@@ -16,9 +16,10 @@ You can build it directly against an unreleased Stage 1 GHC tree without Hackage
   and single-file Haskell `-c` compilations (`.hs`, `.lhs`, `.hs-boot`, `.lhs-boot`). Other
   invocations, such as `--make`, `--interactive`, `--info`, C/Cmm/Asm inputs, and linking,
   run the configured GHC directly.
-- `ghc-worker-daemon`: Persistent GHC API server (`CliWorker.*`). It keeps external package
-  interfaces warm in `ExternalPackageState` (`EPS`) across requests while giving each request
-  an isolated `HomePackageTable`, `FinderCache`, `TmpFs`, and pipe-backed diagnostic logger.
+- `ghc-worker-daemon`: Persistent GHC API server (`CliWorker.*`). It reuses the
+  name and package database caches across requests. Each `-c` request runs
+  GHC's one-shot pipeline with fresh interface state, finder cache, temporary
+  file state, and diagnostic logger.
 - `CliWorker.Socket`: Portable Linux and macOS `AF_UNIX` stream socket framing, `flock`
   coordination, and concurrent pipe output capture via `CApiFFI` and `System.Posix`.
 

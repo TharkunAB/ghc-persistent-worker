@@ -10,13 +10,9 @@ module CliWorker.Compiler (
 import CliWorker.Compat (
   UnitDbCache,
   emptyUnitDbCache,
-  findImportedHomeModule,
   initFreshUnits,
-  loadByteCodeCompat,
   mkHomeUnitEnvCompat,
   mkRequestUnitEnv,
-  summariseSource,
-  summaryDirectImports,
  )
 import CliWorker.DependencyScan (DependencyScanner, newDependencyScanner, scanDependencies)
 import CliWorker.Socket (
@@ -45,29 +41,18 @@ import Control.Exception (
   try,
  )
 import Control.Monad (forM_, unless, when)
-import Data.Foldable (for_)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (newIORef, readIORef)
 import Data.Int (Int32)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
-import Data.Set (Set)
-import Data.Set qualified as Set
-import Data.Time (UTCTime)
 import GHC (
   DynFlags (..),
   GeneralFlag (..),
   GhcException (..),
   GhcLink (..),
   GhcMode (..),
-  IsBootInterface (..),
-  ModIface,
-  ModIface_ (..),
-  ModSummary (..),
-  ModuleName,
   gopt,
-  ml_hi_file,
-  moduleName,
   noSrcSpan,
   parseDynamicFlags,
   parseTargetFiles,
@@ -77,43 +62,30 @@ import GHC.Data.FastString (getFastStringTable, getFastStringZEncCounter)
 import GHC.Driver.Config.Diagnostic (initDiagOpts, initPrintConfig)
 import GHC.Driver.Config.Logger (initLogFlags)
 import GHC.Driver.DynFlags (PackageDBFlag (..), PkgDbRef (..), TrustFlag (..))
-import GHC.Driver.Env (HscEnv (..), hscSetFlags, hsc_HPT)
-import GHC.Driver.Env.KnotVars (emptyKnotVars, knotVarsFromModuleEnv)
+import GHC.Driver.Env (HscEnv (..), hscSetFlags)
+import GHC.Driver.Env.KnotVars (emptyKnotVars)
 import GHC.Driver.Errors (printMessages, printOrThrowDiagnostics)
 import GHC.Driver.Errors.Types (GhcMessage (..))
 import GHC.Driver.Flags (DumpFlag (Opt_D_dump_faststrings, Opt_D_faststring_stats))
-import GHC.Driver.Main (initHscEnv, initModDetails)
-import GHC.Driver.Messager (oneShotMsg)
+import GHC.Driver.Main (initHscEnv)
 import GHC.Driver.Monad (Session (Session), unGhc)
-import GHC.Driver.Pipeline (compileOne')
-import GHC.Driver.Session (targetProfile, updatePlatformConstants, ways, xopt)
-import GHC.Iface.Binary (CheckHiWay (IgnoreHiWay), TraceBinIFace (QuietBinIFace), readBinIface)
-import GHC.LanguageExtensions.Type qualified as LangExt
+import GHC.Driver.Phases (StopPhase (NoStop))
+import GHC.Driver.Pipeline (oneShot)
+import GHC.Driver.Session (updatePlatformConstants, ways)
 import GHC.Platform.Constants (PlatformConstants)
 import GHC.Runtime.Interpreter.Types (Interp)
 import GHC.Settings.Config (cBooterVersion, cProjectVersion, cStage)
 import GHC.Types.Error (MessageClass (MCOutput))
-import GHC.Types.Name.Env (emptyNameEnv)
-import GHC.Types.PkgQual (PkgQual (NoPkgQual))
 import GHC.Types.SourceError (SourceError, srcErrorMessages)
 import GHC.Types.SrcLoc (mkGeneralLocated, unLoc)
-import GHC.Unit (moduleUnitId)
-import GHC.Unit.Finder (FindResult (..), initFinderCache)
+import GHC.Unit.Env (UnitEnv (ue_eps))
+import GHC.Unit.External (initExternalUnitCache)
+import GHC.Unit.Finder (initFinderCache)
 import GHC.Unit.Home (HomeUnit)
 import GHC.Unit.Home.Graph qualified as HUG
-import GHC.Unit.Home.ModInfo (HomeModInfo (..), HomeModLinkable (..))
-import GHC.Unit.Home.PackageTable (
-  HomePackageTable,
-  addHomeModInfoToHpt,
-  emptyHomePackageTable,
-  lookupHpt,
- )
-import GHC.Unit.Module.Deps (Dependencies (..))
-import GHC.Unit.Module.Env (mkModuleEnv)
-import GHC.Unit.Module.ModIface (mi_boot)
-import GHC.Unit.Module.ModSummary (isBootSummary)
+import GHC.Unit.Home.PackageTable (emptyHomePackageTable)
 import GHC.Unit.State (UnitState)
-import GHC.Unit.Types (GenWithIsBoot (..), UnitId)
+import GHC.Unit.Types (UnitId)
 import GHC.Utils.Logger (
   DumpFormat (FormatText),
   Logger,
@@ -141,43 +113,20 @@ import GHC.Utils.Outputable (
   (<+>),
  )
 import GHC.Utils.TmpFs (TmpFs, cleanTempDirs, cleanTempFiles, initTmpFs)
-import System.Directory (
-  canonicalizePath,
-  doesFileExist,
-  getFileSize,
-  getModificationTime,
-  setCurrentDirectory,
- )
+import System.Directory (setCurrentDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.IO (Handle, hFlush, hPutStr, hPutStrLn)
 
-{- Note [External EPS vs Per-Request HPT]
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-GHC divides loaded module interfaces into two tables:
+{- Note [One-shot interface state]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The driver uses OneShot for -c. The one-shot pipeline loads home and package
+interfaces into the ExternalPackageState (EPS). An EPS entry can contain an
+interface or a lazy typechecking action that holds the request's logger.
 
-1. ExternalPackageState (EPS), stored in 'ue_eps' inside 'HscEnv'.
-   EPS caches interfaces from external package databases (-package-db).
-   In OneShot mode (-c), GHC also loads home-unit (-i) interfaces into EPS.
-   Once a home-unit interface enters EPS, GHC cannot evict or replace it.
-   That breaks testsuite runs where many tests define 'module Main' or 'module Helper'
-   with different definitions.
-
-2. HomePackageTable (HPT), stored per home unit in 'ue_home_unit_graph'.
-   In CompManager mode, GHC looks up home-unit modules in HPT and asserts that
-   home-unit modules never enter EPS.
-
-To keep EPS warm across all requests while preventing home-unit collisions:
-- Every request runs in 'CompManager' mode with 'NoLink', sharing 'baseHscEnv's
-  'NameCache' and 'ExternalUnitCache' (EPS). External packages such as 'base' and
-  'ghc-internal' are parsed and hydrated once per daemon.
-- Every request receives a fresh, empty 'HomePackageTable' and a fresh 'FinderCache'.
-- Before calling 'compileOne'', 'populateRequestHpt' resolves the target module's
-  transitive home-unit imports using the request's own '-i' and '-hidir' paths.
-- Resolved home-unit interfaces are served from 'wsHomeModCache', which is keyed by
-  '(UnitId, canonicalHiPath)' and validated against on-disk '(mtime, fileSize)'.
-  Different directories or modified '.hi' files never collide, while multi-module
-  chains reuse already-hydrated 'HomeModInfo' values directly from memory.
+Create an EPS for each request. A later request can use a different home
+interface for the same module name, and its diagnostics need its own logger.
+Keep the NameCache and unit database cache across requests.
 -}
 
 {- Note [Cohort Gate for Process Context]
@@ -226,13 +175,6 @@ data UnitCacheKey = UnitCacheKey
   }
   deriving stock (Eq, Ord)
 
--- | Cached home-unit module interface and hydrated details, validated by file stat.
-data CachedHomeMod = CachedHomeMod
-  { chmInfo :: !HomeModInfo
-  , chmMtime :: !UTCTime
-  , chmSize :: !Integer
-  }
-
 -- | Cohort key for process-global working directory and environment variables.
 data ProcessContext = ProcessContext
   { pcCwd :: !FilePath
@@ -253,7 +195,6 @@ data WorkerState = WorkerState
   { wsBaseEnv :: !HscEnv
   , wsUnitLock :: !(MVar UnitDbCache)
   , wsUnitCache :: !(TVar (Map UnitCacheKey CachedUnit))
-  , wsHomeModCache :: !(TVar (Map (UnitId, FilePath) CachedHomeMod))
   , wsInterp :: !(TVar (Maybe Interp))
   , wsInitialEnv :: !(Map String (Maybe String))
   , wsScanner :: !DependencyScanner
@@ -287,7 +228,6 @@ newWorkerState mbTopDir = do
   wsScanner <- newDependencyScanner mbTopDir
   wsUnitLock <- newMVar emptyUnitDbCache
   wsUnitCache <- newTVarIO Map.empty
-  wsHomeModCache <- newTVarIO Map.empty
   wsInterp <- newTVarIO (hsc_interp wsBaseEnv)
   initialPairs <- mapM (\k -> (k,) <$> lookupEnv k) trackedEnvKeys
   let wsInitialEnv = Map.fromList initialPairs
@@ -302,7 +242,6 @@ newWorkerState mbTopDir = do
       { wsBaseEnv
       , wsUnitLock
       , wsUnitCache
-      , wsHomeModCache
       , wsInterp
       , wsInitialEnv
       , wsScanner
@@ -459,140 +398,6 @@ ensureCachedUnit ws logger cwd envPairs dflags0 = do
               atomically (modifyTVar' ws.wsUnitCache (Map.insert key entry))
             pure (dbCache1, (us, hu, dflags1))
 
-statInterfaceFile :: FilePath -> IO (Maybe (FilePath, UTCTime, Integer))
-statInterfaceFile path = do
-  exists <- doesFileExist path
-  if not exists
-    then pure Nothing
-    else do
-      res <- try @IOError do
-        canon <- canonicalizePath path
-        mtime <- getModificationTime canon
-        sz <- getFileSize canon
-        pure (canon, mtime, sz)
-      pure (either (const Nothing) Just res)
-
--- | Populate @reqHpt@ in dependency post-order with all reachable home-unit
--- interfaces for @summary@. See Note [External EPS vs Per-Request HPT].
-populateRequestHpt ::
-  WorkerState ->
-  HscEnv ->
-  ModSummary ->
-  IO HscEnv
-populateRequestHpt ws reqHscEnv0 summary = do
-  let uid = homeUnitId_ (hsc_dflags reqHscEnv0)
-      targetMod = ms_mod summary
-      targetIsBoot = isBootSummary summary
-      hpt = hsc_HPT reqHscEnv0
-
-  visitedRef <- newIORef (Set.empty :: Set (ModuleName, IsBootInterface))
-  hasBootDepsRef <- newIORef False
-
-  let loadDep :: ModuleName -> IsBootInterface -> PkgQual -> IO ()
-      loadDep modName isBoot pkgQual = do
-        visited <- readIORefCompat visitedRef
-        unless (Set.member (modName, isBoot) visited) do
-          writeIORefCompat visitedRef (Set.insert (modName, isBoot) visited)
-          findRes <- findImportedHomeModule reqHscEnv0 modName pkgQual
-          case findRes of
-            Found modLoc foundMod
-              | moduleUnitId foundMod == uid
-              , not (foundMod == targetMod && isBoot == NotBoot && targetIsBoot == NotBoot) -> do
-                  let rawHiPath
-                        | isBoot == IsBoot = ml_hi_file modLoc ++ "-boot"
-                        | otherwise = ml_hi_file modLoc
-                  mbStat <- statInterfaceFile rawHiPath
-                  for_ mbStat \(canonHi, mtime, sz) -> do
-                    cachedMap <- atomically (readTVar ws.wsHomeModCache)
-                    case Map.lookup (uid, canonHi) cachedMap of
-                      Just CachedHomeMod {chmInfo, chmMtime, chmSize}
-                        | chmMtime == mtime
-                        , chmSize == sz
-                        , mi_module (hm_iface chmInfo) == foundMod
-                        , mi_boot (hm_iface chmInfo) == isBoot -> do
-                            loadTransitiveDeps uid (hm_iface chmInfo)
-                            unless (Set.null (dep_boot_mods (mi_deps (hm_iface chmInfo)))) do
-                              writeIORefCompat hasBootDepsRef True
-                            insertIfCompatible hpt isBoot chmInfo
-                      _ -> do
-                        eIface <-
-                          try @SomeException $
-                            readBinIface
-                              (targetProfile (hsc_dflags reqHscEnv0))
-                              (hsc_NC reqHscEnv0)
-                              IgnoreHiWay
-                              QuietBinIFace
-                              canonHi
-                        case eIface of
-                          Right iface
-                            | mi_module iface == foundMod
-                            , mi_boot iface == isBoot -> do
-                                loadTransitiveDeps uid iface
-                                unless (Set.null (dep_boot_mods (mi_deps iface))) do
-                                  writeIORefCompat hasBootDepsRef True
-                                details <- initModDetails reqHscEnv0 iface
-                                !linkable <- loadByteCodeCompat reqHscEnv0 modLoc iface details
-                                let !hmi = HomeModInfo iface details linkable
-                                atomically $
-                                  modifyTVar'
-                                    ws.wsHomeModCache
-                                    (Map.insert (uid, canonHi) (CachedHomeMod hmi mtime sz))
-                                insertIfCompatible hpt isBoot hmi
-                          _ -> pure ()
-            _ -> pure ()
-
-      loadTransitiveDeps :: UnitId -> ModIface -> IO ()
-      loadTransitiveDeps homeUid iface = do
-        let deps = mi_deps iface
-        forM_ (Set.toList (dep_direct_mods deps)) \(_lvl, depUid, GWIB depName depBoot) ->
-          when (depUid == homeUid) do
-            loadDep depName depBoot NoPkgQual
-        forM_ (dep_orphs deps ++ dep_finsts deps) \depMod ->
-          when (moduleUnitId depMod == homeUid) do
-            loadDep (moduleName depMod) NotBoot NoPkgQual
-
-      insertIfCompatible :: HomePackageTable -> IsBootInterface -> HomeModInfo -> IO ()
-      insertIfCompatible hptTbl isBoot hmi = do
-        existing <- lookupHpt hptTbl (moduleName (mi_module (hm_iface hmi)))
-        case existing of
-          -- Never overwrite a full NotBoot module in HPT with its IsBoot stub.
-          Just prev | mi_boot (hm_iface prev) == NotBoot && isBoot == IsBoot -> pure ()
-          _ -> addHomeModInfoToHpt hmi hptTbl
-
-  forM_ (summaryDirectImports summary) \(modName, isBoot, pkgQual) ->
-    loadDep modName isBoot pkgQual
-
-  hasBootDeps <- readIORefCompat hasBootDepsRef
-  if not hasBootDeps && targetIsBoot == NotBoot
-    then pure reqHscEnv0
-    else do
-      -- Rehydrate with a knot variable when hs-boot loops are present.
-      knotRef <- newIORef emptyNameEnv
-      let reqHscEnvKnot =
-            reqHscEnv0
-              { hsc_type_env_vars = knotVarsFromModuleEnv (mkModuleEnv [(targetMod, knotRef)])
-              }
-      visited <- readIORefCompat visitedRef
-      forM_ (Set.toList visited) \(modName, _boot) -> do
-        mbHmi <- lookupHpt hpt modName
-        for_ mbHmi \hmi -> do
-          details' <- initModDetails reqHscEnvKnot (hm_iface hmi)
-          addHomeModInfoToHpt (hmi {hm_details = details'}) hpt
-      pure reqHscEnvKnot
-  where
-    readIORefCompat = readIORef
-    writeIORefCompat = writeIORef
-
-recordCompiledHomeMod :: WorkerState -> UnitId -> ModSummary -> HomeModInfo -> IO ()
-recordCompiledHomeMod ws uid summary hmi = do
-  let hiPath = ml_hi_file (ms_location summary)
-  mbStat <- statInterfaceFile hiPath
-  for_ mbStat \(canonHi, mtime, sz) ->
-    atomically $
-      modifyTVar'
-        ws.wsHomeModCache
-        (Map.insert (uid, canonHi) (CachedHomeMod hmi mtime sz))
-
 showVerboseBanner :: Handle -> DynFlags -> IO ()
 showVerboseBanner errH dflags =
   when (verbosity dflags >= 2) do
@@ -703,7 +508,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
   let baseEnv = ws.wsBaseEnv
       dflags0 =
         (hsc_dflags baseEnv)
-          { ghcMode = CompManager
+          { ghcMode = OneShot
           , ghcLink = NoLink
           , verbosity = 1
           }
@@ -731,23 +536,21 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         let (dflags2, srcs, objs) = parseTargetFiles dflags1 (map unLoc fileishArgs)
         unless (null objs) do
           throwIO (UsageError ("unrecognised object input in -c worker: " ++ unwords objs))
-        srcFile <- case srcs of
-          [(s, Nothing)] -> pure s
-          [(s, Just _)] -> pure s
-          [] -> throwIO (UsageError "no input files")
-          _ -> throwIO (UsageError "multiple input files in single-module worker")
+        unless (length srcs == 1) do
+          throwIO (UsageError "expected one input file in -c worker")
 
         (unitState, homeUnit, dflags4) <- ensureCachedUnit ws logger2 cwd envPairs dflags2
 
         reqHpt <- emptyHomePackageTable
         reqFc <- initFinderCache
+        reqEps <- initExternalUnitCache
         mbCachedInterp <- atomically (readTVar ws.wsInterp)
         dbCacheSnap <- readMVar ws.wsUnitLock
 
         let uid = homeUnitId_ dflags4
             hue = mkHomeUnitEnvCompat dbCacheSnap unitState dflags4 reqHpt homeUnit
             hug = HUG.unitEnv_singleton uid hue
-            unitEnv = mkRequestUnitEnv baseEnv uid hug dflags4
+            unitEnv = (mkRequestUnitEnv baseEnv uid hug dflags4) {ue_eps = reqEps}
             seedEnv =
               hscSetFlags dflags4 $
                 baseEnv
@@ -770,35 +573,8 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
               atomically $ modifyTVar' ws.wsInterp (<|> hsc_interp envWithInterp)
             pure envWithInterp
 
-        eSumm <- summariseSource reqHscEnv0 srcFile
-        summary <- case eSumm of
-          Right ms -> pure ms
-          Left errs -> do
-            printMessages logger2 printCfg diagOpts errs
-            throwIO (ExitFailure 1)
-
-        -- If the module enables TemplateHaskell inside OPTIONS_GHC/LANGUAGE pragma,
-        -- ensure an interpreter is initialized when needed.
-        let msFlags = ms_hspp_opts summary
-        reqHscEnv1 <- populateRequestHpt ws reqHscEnv0 summary
-        let messager hscEnv _modIdx recomp _node = oneShotMsg (hsc_logger hscEnv) recomp
-
-        hmi <-
-          compileOne'
-            (Just messager)
-            reqHscEnv1
-            summary
-            1
-            1
-            Nothing
-            (HomeModLinkable Nothing Nothing)
-
-        when (isJust (hsc_interp reqHscEnv1)) do
-          atomically $ modifyTVar' ws.wsInterp (<|> hsc_interp reqHscEnv1)
-        let _ = xopt LangExt.TemplateHaskell msFlags
-
-        recordCompiledHomeMod ws uid summary hmi
-        dumpFinalFastStringStats (hsc_logger reqHscEnv1)
+        oneShot reqHscEnv0 NoStop srcs
+        dumpFinalFastStringStats (hsc_logger reqHscEnv0)
         pure 0
       )
       `finally` cleanup dflags1 logger2
