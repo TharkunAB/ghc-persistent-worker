@@ -55,6 +55,15 @@ The disk cache requires Linux and a verified fingerprint of the worker and
 its mapped libraries. The worker skips the disk cache if a mapping cannot
 be verified. It ignores a damaged cache file and leaves it in place.
 
+A worker built with `positive_cpp_cache=yes` can also reuse validated
+non-empty CPP dependency lists across scans. Set
+`GHC_WORKER_POSITIVE_CPP_CACHE` to the absolute path of an existing,
+user-owned directory with mode `0700`. Use a trusted path. The worker
+runs normal preprocessing and verifies the current buffer and selected
+header paths before reuse. The worker uses stock parsing for ineligible
+inputs and leaves invalid cache files intact. This option is off by
+default and independent of the empty CPP cache.
+
 Single-module compilation uses a new daemon when the ordered database stack
 or a package registration changes. The wrapper checks the default user
 database even when its directory does not exist yet. A `GHC_PACKAGE_PATH`
@@ -121,6 +130,29 @@ For a Hadrian stage executable, the worker uses the directory that contains
 that stage's settings. The `compiler_libdir` field records the target library
 directory reported by GHC. These directories can belong to different stages.
 Leave the variable unset to use the standard dynamic build.
+
+### Stage0 CPP API companion
+
+Use the companion only with a retained Linux GHC 10.1 toolchain and the
+bootstrap compiler that built its Stage0 archive. Use a matching GHC
+source checkout with the CPP cache hooks. The builder needs Python 3.11
+and GNU ar. Give it an output directory that does not exist yet.
+
+```sh
+./cli-worker/stage0-api.py build "$companion" "$stage0" "$bootstrap" "$ghc_source"
+GHC_WORKER_STAGE0_BOOTSTRAP="$bootstrap" \
+GHC_WORKER_STAGE0_API_COMPANION="$companion" \
+  ./cli-worker/release.sh prepare --build-root "$build_root" "$stage0"
+```
+
+The companion recompiles three API modules and puts them in a private
+copy of the Stage0 archive. Its manifest records the input compiler,
+bootstrap and original archive digests, plus source and output hashes.
+Preparation checks the manifest before and after linking. It records the
+manifest with the release and continues to use the retained GHC executable
+for ordinary compilation. The worker uses the companion at link time only.
+Promotion checks the recorded executable and configuration hashes.
+To use the CPP cache, set `GHC_WORKER_POSITIVE_CPP_CACHE` as described above.
 
 ## Local releases
 

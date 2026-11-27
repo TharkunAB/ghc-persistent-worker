@@ -43,6 +43,12 @@ DAEMON_MODE=dynamic
 DAEMON_FLAGS=(-dynamic -package ghc)
 SHIM_FLAGS=()
 
+STAGE0_COMPANION=${GHC_WORKER_STAGE0_API_COMPANION:-}
+if [[ -n $STAGE0_COMPANION && -z ${GHC_WORKER_STAGE0_BOOTSTRAP:-} ]]; then
+  echo "The Stage0 API companion requires GHC_WORKER_STAGE0_BOOTSTRAP" >&2
+  exit 1
+fi
+
 # The Stage0 executable uses the bootstrap RTS. Its libdir provides the
 # package database with the API archive compiled by the bootstrap compiler.
 if [[ -n ${GHC_WORKER_STAGE0_BOOTSTRAP:-} ]]; then
@@ -76,16 +82,25 @@ PYRTS
     exit 1
   fi
   DAEMON_ARCHIVE=$(realpath "$(package_field library-dirs)/libHSghc-10.1-inplace.a")
-  archive_digest() {
+  file_digest() {
     local line
-    line=$(sha256sum -- "$DAEMON_ARCHIVE") || return
+    line=$(sha256sum -- "$1") || return
     printf '%s\n' "${line%% *}"
   }
-  DAEMON_ARCHIVE_SHA256=$(archive_digest)
+  DAEMON_ARCHIVE_SHA256=$(file_digest "$DAEMON_ARCHIVE")
   DAEMON_FLAGS=(
     -static -optl-fuse-ld=gold -package-env - -clear-package-db
     -package-db "$PACKAGE_DB" -package-id ghc-10.1-inplace
   )
+  if [[ -n $STAGE0_COMPANION ]]; then
+    STAGE0_COMPANION=$(realpath "$STAGE0_COMPANION")
+    verify_companion() {
+      python3 "$SRC_DIR/stage0-api.py" verify "$STAGE0_COMPANION" "$REAL_GHC" "$DAEMON_GHC" "$DAEMON_ARCHIVE"
+    }
+    verify_companion
+    manifest_sha256=$(file_digest "$STAGE0_COMPANION/manifest.json")
+    DAEMON_FLAGS+=(-package-db "$STAGE0_COMPANION/package.conf.d")
+  fi
 fi
 
 COMMON_GHC_FLAGS=(
@@ -131,6 +146,7 @@ echo "[build.sh] Building ghc-worker-daemon with $DAEMON_GHC (target: $REAL_GHC)
 # The fork and stock GHC have the same version. Probe the API used by the daemon.
 iface_cache_hook=no
 iface_capability=no
+positive_cpp_cache=no
 if [[ $GHC_NUM_VER == 10.1 || $GHC_NUM_VER == 10.1.* ]]; then
   cat > "$BUILD_TMP/CheckIfaceHook.hs" <<'HS'
 {-# LANGUAGE NoImplicitPrelude #-}
@@ -161,6 +177,30 @@ HS
     DAEMON_FLAGS+=(-DGHC_WORKER_IFACE_CAPABILITY)
     iface_capability=yes
   fi
+  cat > "$BUILD_TMP/CheckPositiveCppCache.hs" <<'HS'
+{-# LANGUAGE NoImplicitPrelude #-}
+module CheckPositiveCppCache (runner, emitter) where
+import GHC.Driver.Env (HscEnv)
+import GHC.Driver.MakeFile (doMkDependModuleGraphWithCppDeps)
+import GHC.Driver.Monad (GhcMonad)
+import GHC.Driver.Pipeline.Execute (runCppPhaseWithMacroHeader)
+import GHC.Driver.Session (DynFlags)
+import GHC.Unit.Module.Graph (ModuleGraph)
+import GHC.Unit.Module.ModSummary (ModSummary)
+import Prelude (FilePath, IO, Maybe)
+
+runner :: HscEnv -> FilePath -> FilePath -> IO (FilePath, Maybe FilePath)
+runner = runCppPhaseWithMacroHeader
+
+emitter :: GhcMonad m => (ModSummary -> IO [FilePath] -> IO [FilePath])
+        -> DynFlags -> ModuleGraph -> m ()
+emitter = doMkDependModuleGraphWithCppDeps
+HS
+  if "$DAEMON_GHC" "${DAEMON_FLAGS[@]}" -fno-code -v0 "$BUILD_TMP/CheckPositiveCppCache.hs" \
+      > "$BUILD_TMP/check-positive-cpp-cache.log" 2>&1; then
+    DAEMON_FLAGS+=(-DGHC_WORKER_CPP_MACRO_HEADER)
+    positive_cpp_cache=yes
+  fi
   cat > "$BUILD_TMP/CheckMkDependOutput.hs" <<'HS'
 {-# LANGUAGE NoImplicitPrelude #-}
 module CheckMkDependOutput (MkDependOutput (MkDepend_None)) where
@@ -170,6 +210,11 @@ HS
       > "$BUILD_TMP/check-mkdepend-output.log" 2>&1; then
     DAEMON_FLAGS+=(-DGHC_WORKER_MKDEPEND_OUTPUT)
   fi
+fi
+if [[ -n $STAGE0_COMPANION && $positive_cpp_cache != yes ]]; then
+  echo "The Stage0 API companion lacks the CPP dependency cache API" >&2
+  cat "$BUILD_TMP/check-positive-cpp-cache.log" >&2
+  exit 1
 fi
 "$DAEMON_GHC" \
   --make \
@@ -217,9 +262,17 @@ for key in fields:
     if key not in target or key not in daemon or target[key] != daemon[key]:
         sys.exit(f"Stage0 daemon RTS ABI mismatch for {key}: target={target.get(key)}, daemon={daemon.get(key)}")
 PYRTS
-  if [[ $(archive_digest) != "$DAEMON_ARCHIVE_SHA256" ]]; then
+  if [[ $(file_digest "$DAEMON_ARCHIVE") != "$DAEMON_ARCHIVE_SHA256" ]]; then
     echo "The Stage0 API archive changed during the build: $DAEMON_ARCHIVE" >&2
     exit 1
+  fi
+  if [[ -n $STAGE0_COMPANION ]]; then
+    verify_companion
+    if [[ $(file_digest "$STAGE0_COMPANION/manifest.json") != "$manifest_sha256" ]]; then
+      echo "The Stage0 API companion changed during the build" >&2
+      exit 1
+    fi
+    cp -- "$STAGE0_COMPANION/manifest.json" "$BUILD_TMP/stage0-api-inputs.json"
   fi
 fi
 
@@ -244,6 +297,10 @@ write_cfg_atomic() {
 install_atomic "$BUILD_TMP/ghc-shim" "$OUT_DIR/ghc-shim"
 install_atomic "$BUILD_TMP/ghc-shim" "$OUT_DIR/ghc"
 install_atomic "$BUILD_TMP/ghc-worker-daemon" "$OUT_DIR/ghc-worker-daemon"
+if [[ -n $STAGE0_COMPANION ]]; then
+  cp -- "$BUILD_TMP/stage0-api-inputs.json" "$OUT_DIR/stage0-api-inputs.json.tmp.$$"
+  mv -f -- "$OUT_DIR/stage0-api-inputs.json.tmp.$$" "$OUT_DIR/stage0-api-inputs.json"
+fi
 
 write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc.daemon"
@@ -262,12 +319,16 @@ write_cfg_atomic "$GLOBAL_PACKAGE_DB" "$OUT_DIR/ghc-shim.global-package-db"
   printf 'compiler_libdir=%s\n' "$LIBDIR"
   printf 'iface_cache_hook=%s\n' "$iface_cache_hook"
   printf 'iface_capability=%s\n' "$iface_capability"
+  printf 'positive_cpp_cache=%s\n' "$positive_cpp_cache"
   printf 'daemon_build_compiler=%s\n' "$DAEMON_GHC"
   printf 'daemon_build_compiler_version=%s\n' "$("$DAEMON_GHC" --numeric-version)"
   if [[ $DAEMON_MODE == stage0-static ]]; then
     printf 'daemon_ghc_package_db=%s\n' "$PACKAGE_DB"
     printf 'daemon_ghc_archive=%s\n' "$DAEMON_ARCHIVE"
     printf 'daemon_ghc_archive_sha256=%s\n' "$DAEMON_ARCHIVE_SHA256"
+    if [[ -n $STAGE0_COMPANION ]]; then
+      printf 'daemon_api_companion_manifest_sha256=%s\n' "$manifest_sha256"
+    fi
   fi
 } > "$OUT_DIR/worker-build-metadata"
 

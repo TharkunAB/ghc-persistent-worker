@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE GADTs #-}
 
 -- | Reuse GHC's dependency analysis and Makefile rows between compatible requests.
 module CliWorker.DependencyScan (
@@ -37,8 +38,24 @@ import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.DynFlags (MkDependOutput (..))
 #endif
 import GHC.Driver.Env (HscEnv (..), hsc_known_home_modules, hsc_mod_graph, setModuleGraph)
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+import GHC.Driver.Flags (GeneralFlag (Opt_KeepTmpFiles, Opt_Pp))
+#else
 import GHC.Driver.Flags (GeneralFlag (Opt_KeepTmpFiles))
+#endif
 import GHC.Driver.MakeFile (doMkDependModuleGraph)
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+import Data.IORef (modifyIORef')
+import GHC.Driver.Hooks (runPhaseHook)
+import GHC.Driver.Session (pgm_P)
+import System.FilePath (addTrailingPathSeparator)
+import GHC.Driver.MakeFile (doMkDependModuleGraphWithCppDeps)
+import Text.Read (readMaybe)
+import GHC.Driver.Phases qualified as Phases
+import GHC.Driver.Pipeline.Execute (phaseOutputFilenameNew, runCppPhaseWithMacroHeader, runPhase)
+import GHC.Driver.Pipeline.Phases (PhaseHook (..), TPhase (..))
+import GHC.Types.SourceFile qualified as Src
+#endif
 import GHC.Driver.Monad (Session (Session), reflectGhc)
 import GHC.Driver.Plugins (Plugins (..))
 import GHC.Driver.Session (DynFlags (..), GhcMode (MkDepend), gopt, xopt)
@@ -73,6 +90,10 @@ import System.IO (IOMode (ReadMode), hClose, openBinaryTempFile, openBinaryTempF
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.OsPath (OsPath)
 import System.Posix.Files (getSymbolicLinkStatus, isRegularFile)
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+import System.Posix.Files (fileMode, fileOwner, intersectFileModes, isDirectory)
+import System.Posix.User (getEffectiveUserID)
+#endif
 import System.FilePath (isAbsolute, makeRelative, normalise, splitExtension, takeDirectory, (<.>), (</>))
 
 -- | Prepared scans in order of use. See Note [Retaining a large dependency graph].
@@ -126,14 +147,40 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
         _ -> forward flags msgClass sourceSpan doc
       scanLogger = pushLogHook recordDiagnostic $
         setLogFlags logger (initLogFlags (hsc_dflags env))
-  sess <- liftIO (Session <$> newIORef env{hsc_logger = scanLogger, hsc_tmpfs = tmpfs})
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+  positiveDir <- liftIO (lookupEnv "GHC_WORKER_POSITIVE_CPP_CACHE")
+  generated <- liftIO (newIORef Map.empty)
+  let originalHook = runPhaseHook (hsc_hooks env)
+      phase :: TPhase a -> IO a
+      phase action = case action of
+        T_Cpp pipe active input -> do
+          output <- phaseOutputFilenameNew (Phases.HsPp Src.HsSrcFile) pipe active Nothing
+          (result, header) <- runCppPhaseWithMacroHeader active input output
+          forMHeader header $ \path ->
+            atomicModifyIORef' generated (\entries -> (Map.insert result path entries, ()))
+          pure result
+        _ -> runPhase action
+      forMHeader value action = maybe (pure ()) action value
+      proofHooks = case (positiveDir, originalHook) of
+        (Just path, Nothing) | isAbsolute path -> (hsc_hooks env){runPhaseHook = Just (PhaseHook phase)}
+        _ -> hsc_hooks env
+      scanEnv = env{hsc_hooks = proofHooks}
+#else
+  let scanEnv = env
+#endif
+  sess <- liftIO (Session <$> newIORef scanEnv{hsc_logger = scanLogger, hsc_tmpfs = tmpfs})
   -- A failed attempt discards only the state for its own arguments.
   liftIO (writeIORef state $! otherScans)
-  result <- MaybeT $ reflectGhc (runMaybeT (scan diagnostics candidate)) sess
+  result <- MaybeT $ reflectGhc (runMaybeT (scan diagnostics candidate
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+     generated originalHook positiveDir
+#endif
+     )) sess
     `finally` (cleanTempFiles logger tmpfs >> cleanTempDirs logger tmpfs)
   liftIO $ writeIORef state $! retainScans (fst result) otherScans
   pure (snd result)
   where
+    require :: String -> Maybe a -> MaybeT GHC.Ghc a
     require reason value = MaybeT $ liftIO do
       when (case value of { Nothing -> True; Just _ -> False }) do
         traceDeps <- lookupEnv "GHC_WORKER_TRACE_DEPS"
@@ -143,7 +190,11 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
 
     check reason ok = require reason (() <$ guard ok)
 
-    scan diagnostics candidate = do
+    scan diagnostics candidate
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+      generated originalHook positiveDir
+#endif
+      = do
       (settings, sources, initialPackageStamp) <- case candidate of
         Just p -> pure (hsc_dflags (preparedEnv p), preparedSources p, Nothing)
         Nothing -> do
@@ -232,13 +283,13 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
           -- Rendering and assembly must use the same row reuse decision.
           plannedRows = [(node, ms, reuse node ms) | (node, ms) <- nodes]
           dirty = [(node, ms) | (node, ms, Nothing) <- plannedRows]
-          render prepare flags requested = do
+          render cppReader prepare flags requested = do
             let fragment = mkModuleGraph (map (prepare . fst) requested)
                 order = [ (mkNodeKey node, start)
                         | AcyclicSCC node <- GHC.topSortModuleGraph False fragment Nothing
                         , Just start <- [Map.lookup (mkNodeKey node) starts] ]
             guard (length order == length requested)
-            if null requested then pure Map.empty else lift (renderRows flags fragment order)
+            if null requested then pure Map.empty else lift (renderRows cppReader flags fragment order)
       analysisDiagnostics <- liftIO (readIORef diagnostics)
       owners <- require "bypass: unsupported diagnostic" (traverse fst analysisDiagnostics)
       let warningOwners = Set.fromList (map (sourceKey root) owners)
@@ -263,12 +314,54 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
             Nothing -> Map.empty
           cachedNodes = filter ((`Map.member` hits) . mkNodeKey . fst) dirty
           freshNodes = filter ((`Map.notMember` hits) . mkNodeKey . fst) dirty
-      cachedRows <- render withoutCppDeps settings{depIncludeCppDeps = False} cachedNodes
-      freshRows <- render id settings freshNodes
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+      positive <- if depIncludeCppDeps settings && not (null freshNodes)
+                      && not (any (isPrefixOf "-pgm") options)
+        then liftIO (openPositiveCppCache abiHash root libdir args positiveDir)
+        else pure Nothing
+      actualHeaders <- liftIO (readIORef generated)
+      let cppKeys = case positive of
+            Just (_, salt, _) -> Map.fromList
+              [(GHC.ms_hspp_file ms, (key, markers)) | (node, ms) <- freshNodes
+              , sourceKey root (msHsFilePath ms) `Set.notMember` warningOwners
+              , Just owner <- [Map.lookup (GHC.ms_hspp_file ms) actualHeaders]
+              , Just (_, paths) <- [Map.lookup (mkNodeKey node) markerInfo]
+              , let markers = Map.restrictKeys newMarkers paths
+              , Just key <- [positiveCppKey context salt ms owner markers]]
+            Nothing -> Map.empty
+          cppEntries = maybe Map.empty (\(_, _, entries) -> entries) positive
+          cppHits = Map.mapMaybe (\(key, markers) -> do
+            paths <- Map.lookup key cppEntries
+            paths <$ guard (validPositivePaths markers paths)) cppKeys
+      parsedCpp <- liftIO (newIORef Map.empty)
+      let cppReader ms parse = do
+            case Map.lookup (GHC.ms_hspp_file ms) cppKeys of
+              Nothing -> parse
+              Just (key, _) -> do
+                paths <- maybe parse pure (Map.lookup (GHC.ms_hspp_file ms) cppHits)
+                modifyIORef' parsedCpp (Map.insert (summaryKey ms) (key, paths))
+                pure paths
+#endif
+      cachedRows <- render Nothing withoutCppDeps settings{depIncludeCppDeps = False} cachedNodes
+      freshRows <- render
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+        (cppReader <$ positive)
+#else
+        Nothing
+#endif
+        id settings freshNodes
       let newRows = Map.union cachedRows freshRows
       check "bypass: diagnostic from Makefile emitter" =<< liftIO (null <$> readIORef diagnostics)
-      headers <- lift (collectHeaders settings freshRows freshNodes)
-      let newHeaders = Map.union (Map.fromList headers) (Map.map (const []) hits)
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+      positiveRows <- liftIO (readIORef parsedCpp)
+      let pendingHeaders = filter ((`Map.notMember` positiveRows) . mkNodeKey . fst) freshNodes
+          positiveHeaders = Map.map snd positiveRows
+#else
+      let pendingHeaders = freshNodes
+          positiveHeaders = Map.empty
+#endif
+      headers <- lift (collectHeaders settings freshRows pendingHeaders)
+      let newHeaders = Map.unions [positiveHeaders, Map.fromList headers, Map.map (const []) hits]
           certified = Set.fromList
             [ key | (node, []) <- headers, Just key <- [Map.lookup node keys] ]
       rows <- MaybeT $ pure $ traverse (\(node, ms, planned) -> do
@@ -296,11 +389,27 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
       check "bypass: line marker existence changed during scan" $
         beforeMarkers `Map.isSubmapOf` afterMarkers && newMarkers `Map.isSubmapOf` afterMarkers
       let currentMarkers = Map.restrictKeys afterMarkers (Set.unions (map (rowMarkerPaths . snd) rows))
-      scanEnv <- lift GHC.getSession
+      retainedEnv <- lift GHC.getSession
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+      let retained = retainedEnv{hsc_hooks = (hsc_hooks retainedEnv){runPhaseHook = originalHook}}
+#else
+      let retained = retainedEnv
+#endif
       neutralLogger <- liftIO initLogger
       liftIO $ do
         installRows makefile (concatMap (rowBytes . snd) rows)
         mapM_ snd (reverse analysisDiagnostics)
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+        case positive of
+          Just (path, _, _) -> do
+            let entries = Map.fromList
+                  [(key, paths) | (node, (key, paths)) <- Map.toList positiveRows
+                    , Just (_, known) <- [Map.lookup node markerInfo]
+                    , validPositivePaths (Map.restrictKeys newMarkers known) paths]
+            unless (entries `Map.isSubmapOf` cppEntries) $
+              writePositiveCppCache path (Map.union entries cppEntries)
+          Nothing -> pure ()
+#endif
         case cache of
           Just (path, _, entries) | not (certified `Set.isSubsetOf` entries) ->
             writeCppCache path (certified `Set.union` Set.fromList (Map.elems hits)) entries
@@ -309,7 +418,15 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
             (True, 0) -> "hit " ++ show (length nodes)
             (True, n) -> "partial " ++ show n ++ "/" ++ show (length nodes)
             _ -> "full " ++ show (length nodes)
-      pure (Prepared args scanEnv{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners currentMarkers, summary ++ case cache of
+      let positiveTrace =
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+            case positive of
+              Just {} -> " positive-cpp " ++ show (Map.size cppHits) ++ "/" ++ show (Map.size cppKeys)
+              Nothing -> ""
+#else
+            ""
+#endif
+      pure (Prepared args retained{hsc_logger = neutralLogger} sources discovered after (Map.fromList rows) warningOwners currentMarkers, summary ++ positiveTrace ++ case cache of
         Just {} -> " cpp-cache " ++ show (Map.size hits) ++ "/" ++ show (Map.size keys)
         Nothing -> "")
 
@@ -559,15 +676,151 @@ writeCppCache path certified previous = do
         (\(temp, handle) -> BS.hPut handle bytes >> hClose handle >> renameFile temp path)
     pure ()
 
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+-- | Read the private, bounded positive CPP store.
+openPositiveCppCache ::
+  IORef (Maybe (Maybe Fingerprint)) -> FilePath -> Maybe FilePath -> [String] ->
+  Maybe FilePath -> IO (Maybe (FilePath, Fingerprint, Map.Map BS.ByteString [FilePath]))
+openPositiveCppCache abiHash root libdir args directory = case directory of
+  Just path | isAbsolute path -> do
+    result <- tryIOError $ runMaybeT do
+      status <- liftIO (getSymbolicLinkStatus path)
+      uid <- liftIO getEffectiveUserID
+      guard (isDirectory status && fileOwner status == uid
+               && intersectFileModes (fileMode status) 0o077 == 0)
+      MaybeT (openTrustedStore path)
+    pure (either (const Nothing) id result)
+  _ -> pure Nothing
+  where
+    openTrustedStore path = do
+      previous <- readIORef abiHash
+      identity <- case previous of
+        Just known -> pure known
+        Nothing -> do
+          digest <- mappedAbiFingerprint
+          writeIORef abiHash (Just digest)
+          pure digest
+      case identity of
+        Nothing -> pure Nothing
+        Just known -> do
+          let file = path </> "positive-cpp-v1.cache"
+          entries <- readPositiveCppCache file
+          pure $ (file, fingerprintString (show (known, root, libdir, args)),) <$> entries
+
+-- | Accept only bounded, well-formed records from the private cache.
+readPositiveCppCache :: FilePath -> IO (Maybe (Map.Map BS.ByteString [FilePath]))
+readPositiveCppCache path = do
+  status <- tryIOError (getSymbolicLinkStatus path)
+  loaded <- case status of
+    Right info | isRegularFile info ->
+      tryIOError (withBinaryFile path ReadMode (`BS.hGet` (cppCacheLimit + 1)))
+    _ -> pure (BS.empty <$ status)
+  pure $ case loaded of
+    Left err | isDoesNotExistError err -> Just Map.empty
+    Right bytes | BS.length bytes <= cppCacheLimit -> do
+      (version : checksum : rows) <- pure (BS8.lines bytes)
+      let payload = BS8.unlines rows
+      guard (version == BS8.pack "ghc-worker-positive-cpp-v1")
+      guard (checksum == cppCacheChecksum payload)
+      records <- readMaybe (BS8.unpack payload) :: Maybe [(String, [FilePath])]
+      guard (all (\(key, paths) -> length key == 32 && all isHexDigit key
+                   && all plainPositivePath paths) records)
+      let entries = Map.fromList [(BS8.pack key, paths) | (key, paths) <- records]
+      entries <$ guard (length records == Map.size entries)
+    _ -> Nothing
+
+-- | Replace a valid store using an atomic rename.
+writePositiveCppCache :: FilePath -> Map.Map BS.ByteString [FilePath] -> IO ()
+writePositiveCppCache path entries = do
+  let payload = BS8.pack (show [(BS8.unpack key, paths) | (key, paths) <- Map.toAscList entries] ++ "\n")
+      bytes = BS8.unlines [BS8.pack "ghc-worker-positive-cpp-v1", cppCacheChecksum payload] <> payload
+  existing <- readPositiveCppCache path
+  when (BS.length bytes <= cppCacheLimit && maybe False (const True) existing) do
+    _ <- tryIOError $
+      bracket
+        (openBinaryTempFile (takeDirectory path) ".ghc-worker-positive-cpp.tmp")
+        (\(temp, handle) -> do
+          _ <- tryIOError (hClose handle)
+          _ <- tryIOError (removeFile temp)
+          pure ())
+        (\(temp, handle) -> BS.hPut handle bytes >> hClose handle >> renameFile temp path)
+    pure ()
+
+-- | Build a receipt from the current buffer and selected marker existence.
+positiveCppKey :: HscEnv -> Fingerprint -> GHC.ModSummary -> FilePath
+               -> Map.Map FilePath Bool -> Maybe BS.ByteString
+positiveCppKey context salt summary owner paths = do
+  let flags = GHC.ms_hspp_opts summary
+  guard (xopt LangExt.Cpp flags && not (gopt Opt_Pp flags))
+  guard (pgm_P flags == pgm_P (hsc_dflags context))
+  let TempDir effectiveTmp = tmpDir flags
+  let withinTmp = isPrefixOf (addTrailingPathSeparator (normalise effectiveTmp))
+  guard (isAbsolute effectiveTmp && withinTmp owner && withinTmp (GHC.ms_hspp_file summary))
+  StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
+  body <- abstractMacroHeader owner (fromForeignPtr buf cur (len - cur))
+  parserReceiptKey context (fingerprintString (show (salt, effectiveTmp, Map.toList paths))) summary
+    (fingerprintByteString body)
+
+-- | Use only filenames that the private store can encode without ambiguity.
+plainPositivePath :: FilePath -> Bool
+plainPositivePath path = not (null path) && all (\c -> c >= ' ' && c <= '~') path
+
+-- | Verify the saved list against the current module's marker snapshot.
+validPositivePaths :: Map.Map FilePath Bool -> [FilePath] -> Bool
+validPositivePaths markers paths =
+  let normalized = map normalise paths
+  in Set.size (Set.fromList normalized) == length paths
+    && all plainPositivePath paths
+    && all (\name -> Map.lookup name markers == Just True) normalized
+
+-- | Replace only the bytes of a proven GHC-owned macro marker in the key.
+-- The original buffer and all its locations still go to the real parser.
+abstractMacroHeader :: FilePath -> BS.ByteString -> Maybe BS.ByteString
+abstractMacroHeader owner bytes = do
+  guard (isAbsolute owner && all (\c -> c > ' ' && c <= '~' && c /= '"' && c /= '\\') owner)
+  let path = BS8.pack owner
+      entry = BS8.pack "# 1 \"" <> path <> BS8.pack "\" 1\n"
+      (prefix, entryAndRest) = BS.breakSubstring entry bytes
+      after = BS.drop (BS.length entry) entryAndRest
+      (skipped, next) = BS8.span (== '\n') after
+      close = BS8.takeWhile (/= '\n') next
+      marker line = case BS8.words line of
+        hash : number : filename : flags ->
+          BS.isPrefixOf (BS8.pack "# ") line
+            && hash == BS8.pack "#" && not (BS.null number) && BS8.all isDigit number
+            && BS8.length filename >= 2 && BS8.head filename == '"' && BS8.last filename == '"'
+            && BS8.count '"' filename == 2
+            && BS8.all (\c -> c >= ' ' && c <= '~' && c /= '\\') filename
+            && all (\f -> BS8.length f == 1 && BS8.head f >= '1' && BS8.head f <= '4') flags
+        _ -> False
+  guard (not (BS.null entryAndRest) && (BS.null prefix || BS8.last prefix == '\n'))
+  guard (not (path `BS.isInfixOf` prefix || path `BS.isInfixOf` after))
+  guard (all (\line -> BS.null line || marker line) (BS8.lines prefix))
+  guard (not (BS.null skipped) && marker close)
+  guard (case BS8.words close of
+    [_, _, filename, flag] -> filename == BS8.pack "\"<command-line>\"" && flag == BS8.pack "2"
+    _ -> False)
+  pure (prefix <> BS8.pack "# 1 \"" <> BS.replicate (BS.length path) 120 <> BS8.pack "\" 1\n" <> after)
+#endif
+
 -- | Key an ordinary buffer already checked for markers by collectMarkerPaths.
 emptyCppKey :: HscEnv -> Fingerprint -> GHC.ModSummary -> Maybe BS.ByteString
 emptyCppKey context salt summary = do
   let flags = GHC.ms_hspp_opts summary
       path = msHsFilePath summary
+  guard (not (xopt LangExt.Cpp flags) && GHC.ms_hspp_file summary == path)
+  StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
+  parserReceiptKey context salt summary
+    (fingerprintByteString (fromForeignPtr buf cur (len - cur)))
+
+-- | Key a known parser input with the ordinary warning and plugin guards.
+parserReceiptKey :: HscEnv -> Fingerprint -> GHC.ModSummary -> Fingerprint -> Maybe BS.ByteString
+parserReceiptKey context salt summary bufferDigest = do
+  let flags = GHC.ms_hspp_opts summary
+      path = msHsFilePath summary
       plugins = hsc_plugins context
       ParserOpts extensions diagnostic = initParserOpts flags
       warningFlagsKey = map fromEnum . EnumSet.toList
-  guard (not (xopt LangExt.Cpp flags) && GHC.ms_hspp_file summary == path)
   guard (".hs" `isSuffixOf` path || ".hs-boot" `isSuffixOf` path)
   guard (null (pluginModNames flags) && null (externalPluginSpecs flags))
   guard (null (EnumSet.toList (dumpFlags flags)) && verbosity flags <= 1)
@@ -575,10 +828,8 @@ emptyCppKey context salt summary = do
   case GHC.ms_parsed_mod summary of
     Just _ -> Nothing
     Nothing -> pure ()
-  StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
-  let bytes = fromForeignPtr buf cur (len - cur)
   pure $ BS8.pack $ show $ fingerprintString $ show
-    ( salt, path, GHC.ms_hs_hash summary, fingerprintByteString bytes, extensions
+    ( salt, path, GHC.ms_hs_hash summary, bufferDigest, extensions
     , warningFlagsKey (diag_warning_flags diagnostic)
     , warningFlagsKey (diag_fatal_warning_flags diagnostic)
     , diag_warn_is_error diagnostic
@@ -675,14 +926,21 @@ setDependencyMakefile path settings = settings{depMakefile = path}
 
 -- | Let GHC render only the requested modules into a private Makefile.
 renderRows ::
+  Maybe (GHC.ModSummary -> IO [FilePath] -> IO [FilePath]) ->
   DynFlags -> GHC.ModuleGraph -> [(NodeKey, BS.ByteString)] ->
   GHC.Ghc (Map.Map NodeKey [BS.ByteString])
-renderRows settings fragment owners = do
+renderRows cppReader settings fragment owners = do
   context <- GHC.getSession
   liftIO $ withSystemTempDirectory "ghc-dependency-rows." $ \dir -> do
     let path = dir </> "fragment.mk"
     sess <- Session <$> newIORef context
-    reflectGhc (doMkDependModuleGraph (setDependencyMakefile path settings) fragment) sess
+    let render =
+#ifdef GHC_WORKER_CPP_MACRO_HEADER
+          maybe doMkDependModuleGraph doMkDependModuleGraphWithCppDeps cppReader
+#else
+          const doMkDependModuleGraph cppReader
+#endif
+    reflectGhc (render (setDependencyMakefile path settings) fragment) sess
     output <- BS8.lines <$> BS.readFile path
     case output of
       marker : rest | marker == startMarker

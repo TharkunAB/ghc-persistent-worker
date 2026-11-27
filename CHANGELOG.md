@@ -2,6 +2,13 @@
 
 ## 2026-11-27
 
+- Add the optional CPP dependency cache for compatible GHC 10.1 builds.
+  A separate Stage0 API companion can supply the two required API hooks
+  for a retained compiler. With the matching source and bootstrap,
+  two independent companion builds produced the same archive and
+  interfaces. Normal release preparation passed for the companion.
+  The cache still requires an explicit private cache directory.
+
 - Qualify the private CPP dependency cache against the installed Stage0
   GHC 10.1.20261127 CLI (`cafe7121a8e6`). On the exact 943-module scan,
   four alternating fresh-daemon pairs took medians of 4.793 s with the

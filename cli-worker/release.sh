@@ -46,7 +46,7 @@ HS
     cd "$smoke"
     unset GHC_WORKER_REAL_GHC GHC_WORKER_DAEMON GHC_WORKER_LIBDIR
     unset GHC_WORKER_STRICT GHC_WORKER_DEPS_ONLY GHC_WORKER_CHECK_ONLY GHC_WORKER_TRACE_DEPS GHC_WORKER_CPP_CACHE
-    unset GHC_WORKER_CHECK_IFACE_CACHE
+    unset GHC_WORKER_CHECK_IFACE_CACHE GHC_WORKER_POSITIVE_CPP_CACHE
     unset GHC_ENVIRONMENT GHC_PACKAGE_PATH GHCRTS
     export GHC_WORKER_SOCKET_DIR="$smoke/socket"
     export GHC_WORKER_IDLE_TIMEOUT=15
@@ -277,6 +277,14 @@ SH
       printf 'worker_source_modified=no\n'
     fi
   } > "$release/metadata"
+  if grep -q '^daemon_api_companion_manifest_sha256=' "$release/metadata"; then
+    (
+      cd "$release"
+      sha256sum -- "$real_ghc" ghc ghc-shim ghc-worker-daemon \
+        ghc.real-ghc ghc.daemon ghc.libdir ghc.global-package-db ghc.pkg-subdir \
+        stage0-api-inputs.json metadata > stage0-api-release.sha256
+    )
+  fi
   touch "$release/verified"
   printf '%s\n' "$release"
   exit
@@ -294,6 +302,11 @@ if [[ $(dirname "$release") != "$build_root/releases" || ! -f $release/verified 
       ! -x $(cat "$release/ghc.real-ghc") || ! -d $(cat "$release/ghc.libdir") ]]; then
   echo "Not a verified release under $build_root/releases: $input" >&2
   exit 1
+fi
+
+if [[ -f $release/stage0-api-inputs.json ]] ||
+    grep -q '^daemon_api_companion_manifest_sha256=' "$release/metadata"; then
+  (cd "$release" && sha256sum --check --strict --quiet stage0-api-release.sha256)
 fi
 
 # os.replace replaces the symlink itself on Linux and macOS. A unique temporary
