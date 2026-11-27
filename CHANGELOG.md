@@ -7,6 +7,16 @@
   source needs compilation, the shim passes the original command and its
   RTS block to GHC.
 
+  Activate `fd8d51d` on the shared Stage1 compiler (GHC 10.1.20261115.1,
+  executable SHA-256 prefix `aac58b24`). On a single-file tuned check,
+  six warm samples per executable gave medians of 19.6 ms for the new
+  worker, 209.4 ms for `2a5a1d0` and 210.1 ms for ordinary GHC. A required
+  compile passed its original arguments to GHC and reproduced all four
+  outputs byte for byte. In the 956-module dependency replay, the new
+  worker took 0.577 s unchanged and 0.617 s after a one-import edit. The
+  preceding worker took 0.589 and 0.608 s. The ordinary GHC reference
+  took 23.284 and 23.498 s. Makefiles, backups and diagnostics matched.
+
 - Retain the `-M` dependency graph when GHC disables both the installed
   global and user package databases and the installed global cache changes.
   The worker keeps checking explicitly selected database paths, including
