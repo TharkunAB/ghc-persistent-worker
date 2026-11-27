@@ -55,6 +55,11 @@ The disk cache requires Linux and a verified fingerprint of the worker and
 its mapped libraries. The worker skips the disk cache if a mapping cannot
 be verified. It ignores a damaged cache file and leaves it in place.
 
+Single-module compilation uses a new daemon when the ordered database stack
+or a package registration changes. The wrapper checks the default user
+database even when its directory does not exist yet. A `GHC_PACKAGE_PATH`
+override or an active package environment sends the command to stock GHC.
+
 ## Build
 
 Build both executables and a ready-to-use toolchain wrapper directory against any GHC binary:

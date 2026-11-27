@@ -2,6 +2,13 @@
 
 ## 2026-11-27
 
+- Select a fresh compilation daemon when the package registration, database
+  order, active user database root or XDG data home changes. This prevents
+  a hidden or removed package from remaining visible across requests.
+  Delegate custom package paths, active package environments and untracked
+  attached package options to GHC. Bare single-file compilation still uses
+  the worker when the wrapper can identify its package inputs.
+
 - Reuse a cached module's first Makefile row when GHC resolves the same
   source and object paths. A change to either path regenerates the row.
   In eight alternating pairs on a 956-module graph this saved a median

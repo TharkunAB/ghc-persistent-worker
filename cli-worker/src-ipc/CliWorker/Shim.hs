@@ -34,11 +34,11 @@ import Control.Exception (
   throwIO,
   try,
  )
-import Control.Monad (when)
+import Control.Monad (filterM, when)
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
 import Data.Char (isSpace)
-import Data.List (isPrefixOf, isSuffixOf, sort)
+import Data.List (isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Word (Word64)
@@ -49,10 +49,15 @@ import GHC.Fingerprint (
  )
 import Numeric (showHex)
 import System.Directory (
+  XdgDirectory (XdgData),
   canonicalizePath,
   createDirectoryIfMissing,
+  doesDirectoryExist,
   doesFileExist,
+  getAppUserDataDirectory,
   getCurrentDirectory,
+  getHomeDirectory,
+  getXdgDirectory,
  )
 import System.Environment (
   getArgs,
@@ -73,10 +78,13 @@ import System.IO (
  )
 import System.IO.Error (tryIOError)
 import System.Posix.Files (
+  deviceID,
+  fileID,
   fileSize,
   getFileStatus,
   modificationTimeHiRes,
   setFileMode,
+  statusChangeTimeHiRes,
  )
 import System.Posix.Process (executeFile)
 import System.Posix.User (getEffectiveUserID)
@@ -123,13 +131,14 @@ a 128-bit MD5 'Fingerprint' over:
 2. Canonical path, high-resolution mtime, and file size of 'ghc-worker-daemon'.
 3. Effective GHC 'topdir' ('-B' flag, 'GHC_WORKER_LIBDIR', or '<shim>.libdir') and the
    stat of '<topdir>/package.conf.d/package.cache'.
-4. Way bitmask ('-prof', '-dynamic', '-static', '-dynamic-too') and package DB flag
-   bitmask ('-clear-package-db', '-no-global-package-db', '-no-user-package-db').
-5. Sorted canonical '-package-db' / '-package-conf' directories and the stat of each
-   '<db>/package.cache'.
+4. Way bitmask and ordered package database operations.
+5. The selected versioned user root, canonical explicit database paths in
+   command-line order, and possible user database paths. The key includes
+   directory and package.cache stamps.
+6. The raw optional XDG_DATA_HOME value. The daemon inherits this variable
+   and uses it for every request, including Template Haskell.
 
-Rebuilding Stage 1 'ghc' or registering a package changes the fingerprint immediately
-and routes subsequent compilations to a fresh daemon.
+Package-path overrides and active package environments go to stock GHC.
 -}
 
 maxResponseDepth :: Int
@@ -216,6 +225,26 @@ runShim = do
     Left _ -> execRealGhc realGhc rawArgs
     Right d -> pure d
 
+  fullEnv <- getEnvironment
+  let (dbOps, userDb, packageEnvironment) = packageInputs daemonArgs
+      selectedEnv = case packageEnvironment of
+        Just selected -> Just selected
+        Nothing -> lookup "GHC_ENVIRONMENT" fullEnv
+  (userRoot, userDbs) <-
+    if isScan
+      then pure (Nothing, [])
+      else do
+        let customTool = any (\name -> lookup name fullEnv /= Nothing) ["GHC_WORKER_REAL_GHC", "GHC_WORKER_LIBDIR"]
+        packagePath <-
+          compileUserDbs
+            selfExe
+            cwd
+            selectedEnv
+            userDb
+            (customTool || topDirFlag /= Nothing)
+            (lookup "GHC_PACKAGE_PATH" fullEnv /= Nothing)
+        maybe (execRealGhc realGhc rawArgs) pure packagePath
+
   daemonBin <- resolveDaemonBin selfExe
   daemonCanon <- canonicalizeOrKeep daemonBin
   configuredTopDir <- resolveConfiguredTopDir selfExe topDirFlag
@@ -228,8 +257,10 @@ runShim = do
       mbConfiguredTopDir
       wayMask
       dbMask
-      packageDbs
-  fullEnv <- getEnvironment
+      dbOps
+      userRoot
+      (lookup "XDG_DATA_HOME" fullEnv)
+      (packageDbs ++ userDbs)
   -- A scan daemon inherits its request environment. Keep its package lookup,
   -- preprocessor and working directory separate from concurrent -c jobs.
   let sockKey
@@ -657,6 +688,13 @@ classifyGhcArgs =
               (drop 14 arg : revDbs)
               inputs
               rest
+        | any (`isPrefixOf` arg) ["-package-db", "-package-conf"]
+        , arg `notElem` ["-package-db", "-package-conf"] ->
+            PassthroughToRealGhc
+        | "-package-env" `isPrefixOf` arg
+        , arg /= "-package-env"
+        , not ("-package-env=" `isPrefixOf` arg) ->
+            PassthroughToRealGhc
         | Set.member arg sepFlags ->
             case rest of
               val : rest1 ->
@@ -892,6 +930,72 @@ exactEnvKeys =
     , "NO_COLOR"
     ]
 
+-- | Collect package DB operations in order and recognize explicit environment selection.
+packageInputs :: [String] -> ([String], Bool, Maybe String)
+packageInputs = go [] True Nothing
+  where
+    go ops user packageEnv = \case
+      [] -> (reverse ops, user, packageEnv)
+      "-package-env" : value : rest -> go ops user (Just value) rest
+      arg : rest
+        | Just value <- stripPrefix "-package-env=" arg -> go ops user (Just value) rest
+        | arg `elem` ["-package-db", "-package-conf"]
+        , _ : remaining <- rest ->
+            go ("path" : ops) user packageEnv remaining
+        | any (`isPrefixOf` arg) ["-package-db=", "-package-conf="] ->
+            go ("path" : ops) user packageEnv rest
+        | arg `elem` ["-clear-package-db", "-no-user-package-db", "-no-user-package-conf"] ->
+            go (arg : ops) False packageEnv rest
+        | arg == "-user-package-db" -> go (arg : ops) True packageEnv rest
+        | arg `elem` ["-global-package-db", "-no-global-package-db"] ->
+            go (arg : ops) user packageEnv rest
+        | Set.member arg sepFlags
+        , _ : remaining <- rest ->
+            go ops user packageEnv remaining
+        | otherwise -> go ops user packageEnv rest
+
+-- | Watch both locations GHC can use for its versioned user database.
+compileUserDbs ::
+  FilePath ->
+  FilePath ->
+  Maybe String ->
+  Bool ->
+  Bool ->
+  Bool ->
+  IO (Maybe (Maybe FilePath, [FilePath]))
+compileUserDbs self cwd selectedEnv userDb customTool override
+  | override || maybe False (/= "-") selectedEnv = pure Nothing
+  | selectedEnv == Just "-" && not userDb = pure (Just (Nothing, []))
+  | customTool = pure Nothing
+  | otherwise = do
+      suffix <- readFirstLine (self ++ ".pkg-subdir")
+      case suffix of
+        Nothing -> pure Nothing
+        Just versioned -> do
+          result <- tryIOError do
+            home <- getHomeDirectory
+            legacy <- getAppUserDataDirectory "ghc"
+            xdg <- getXdgDirectory XdgData "ghc"
+            let appDirs = map (</> versioned) [legacy, xdg]
+                ancestors dir
+                  | takeDirectory dir == dir || dir == home = []
+                  | otherwise = dir : ancestors (takeDirectory dir)
+                local name = name </> (".ghc.environment." ++ versioned)
+                defaultEnv dir = dir </> "environments" </> "default"
+            active <-
+              if selectedEnv == Just "-"
+                then pure False
+                else or <$> traverse doesFileExist (map local (ancestors cwd) ++ map defaultEnv appDirs)
+            roots <- if userDb then filterM doesDirectoryExist appDirs else pure []
+            let selectedRoot = case roots of
+                  root : _ -> Just root
+                  [] -> Nothing
+            pure $
+              if active
+                then Nothing
+                else Just (selectedRoot, [dir </> "package.conf.d" | userDb, dir <- appDirs])
+          pure (either (const Nothing) id result)
+
 statFingerprint :: FilePath -> IO Fingerprint
 statFingerprint path = do
   eSt <- tryIOError (getFileStatus path)
@@ -899,7 +1003,9 @@ statFingerprint path = do
     Left _ -> fingerprintString "missing"
     Right st ->
       fingerprintString
-        ("present:" ++ show (modificationTimeHiRes st) ++ ":" ++ show (fileSize st))
+        ( "present:"
+            ++ show (deviceID st, fileID st, statusChangeTimeHiRes st, modificationTimeHiRes st, fileSize st)
+        )
 
 -- Compute a 32-hex-character socket key. See Note [Deterministic Worker Socket Keys].
 computeSocketKey ::
@@ -908,9 +1014,12 @@ computeSocketKey ::
   Maybe FilePath ->
   Word64 ->
   Word64 ->
+  [String] ->
+  Maybe FilePath ->
+  Maybe String ->
   [FilePath] ->
   IO String
-computeSocketKey realGhcCanon daemonCanon mbTopDir wayMask dbFlagsMask pkgDbs = do
+computeSocketKey realGhcCanon daemonCanon mbTopDir wayMask dbFlagsMask dbOps userRoot xdgDataHome pkgDbs = do
   ghcStatFp <- statFingerprint realGhcCanon
   daemonStatFp <- statFingerprint daemonCanon
   topDirFps <- case mbTopDir of
@@ -919,15 +1028,15 @@ computeSocketKey realGhcCanon daemonCanon mbTopDir wayMask dbFlagsMask pkgDbs = 
       cacheFp <- statFingerprint (td </> "package.conf.d" </> "package.cache")
       pure [fingerprintString ("topdir:" ++ td), cacheFp]
   resolvedDbs <- mapM canonicalizeOrKeep pkgDbs
-  let sortedDbs = sort resolvedDbs
   dbFps <-
     concat
       <$> mapM
         ( \db -> do
+            dbFp <- statFingerprint db
             cacheFp <- statFingerprint (db </> "package.cache")
-            pure [fingerprintString ("db:" ++ db), cacheFp]
+            pure [fingerprintString ("db:" ++ db), dbFp, cacheFp]
         )
-        sortedDbs
+        resolvedDbs
   let parts =
         [ fingerprintString "ghc-cli-worker-v2"
         , fingerprintString realGhcCanon
@@ -935,7 +1044,8 @@ computeSocketKey realGhcCanon daemonCanon mbTopDir wayMask dbFlagsMask pkgDbs = 
         , fingerprintString daemonCanon
         , daemonStatFp
         , fingerprintString ("ways:" ++ show wayMask)
-        , fingerprintString ("dbflags:" ++ show dbFlagsMask)
+        , fingerprintString ("dbflags:" ++ show (dbFlagsMask, dbOps, userRoot))
+        , fingerprintString ("XDG_DATA_HOME:" ++ show xdgDataHome)
         ]
           ++ topDirFps
           ++ dbFps

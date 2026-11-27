@@ -19,6 +19,14 @@ trap 'rm -rf "$BUILD_TMP"' EXIT
 
 LIBDIR=$("$REAL_GHC" --print-libdir)
 GHC_NUM_VER=$("$REAL_GHC" --numeric-version)
+"$REAL_GHC" --info > "$BUILD_TMP/target-info"
+TARGET_ARCH=$(sed -n 's/.*("target arch string","\([[:alnum:]_]*\)").*/\1/p' "$BUILD_TMP/target-info")
+TARGET_OS=$(sed -n 's/.*("target os string","\([[:alnum:]_]*\)").*/\1/p' "$BUILD_TMP/target-info")
+PKG_SUBDIR=
+if [[ $TARGET_ARCH =~ ^[[:alnum:]_]+$ && $TARGET_OS =~ ^[[:alnum:]_]+$ && $GHC_NUM_VER =~ ^[0-9.]+$ ]]; then
+  PKG_SUBDIR="$TARGET_ARCH-$TARGET_OS-$GHC_NUM_VER"
+fi
+
 
 DAEMON_GHC=$REAL_GHC
 DAEMON_MODE=dynamic
@@ -184,10 +192,12 @@ install_atomic "$BUILD_TMP/ghc-worker-daemon" "$OUT_DIR/ghc-worker-daemon"
 write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc.daemon"
 write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc.libdir"
+write_cfg_atomic "$PKG_SUBDIR" "$OUT_DIR/ghc.pkg-subdir"
 
 write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc-shim.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc-shim.daemon"
 write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc-shim.libdir"
+write_cfg_atomic "$PKG_SUBDIR" "$OUT_DIR/ghc-shim.pkg-subdir"
 
 {
   printf 'daemon_build_mode=%s\n' "$DAEMON_MODE"
