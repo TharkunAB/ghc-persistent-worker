@@ -77,6 +77,17 @@ HS
       cmp initial-dependencies deps
       rm deps
 
+      "$real_ghc" "${scan_flags[@]}" +RTS -O64M -RTS >&2
+      cmp initial-dependencies deps
+      rm deps
+      "$release/ghc" "${scan_flags[@]}" +RTS -O64M -RTS 2>first-rts.trace
+      check_trace full first-rts.trace
+      cmp initial-dependencies deps
+      "$release/ghc" "${scan_flags[@]}" +RTS -O64M -RTS 2>warm-rts.trace
+      check_trace hit warm-rts.trace
+      cmp initial-dependencies deps
+      rm deps
+
       printf 'module Smoke where\n' > Smoke.hs
       "$real_ghc" "${scan_flags[@]}" >&2
       if cmp -s initial-dependencies deps; then

@@ -107,6 +107,11 @@ near 1.5 ms while delivering every '+RTS ... -RTS' token verbatim to 'getArgs'.
 Non-intercepted invocations forward those exact tokens to 'real_ghc' via 'executeFile'.
 Intercepted '-c' invocations strip '+RTS ... -RTS' before sending flags to the already
 running daemon.
+
+A dependency scan can use Hadrian's exact RTS block. Use a separate socket
+and pass that block when starting the daemon. The real RTS parses the
+original command line before GHC expands response files. An RTS block in a
+response file must go to real GHC.
 -}
 
 {- Note [Deterministic Worker Socket Keys]
@@ -161,6 +166,16 @@ supportsDependencyScan = False
 data WorkerMode = NoMode | SingleCompile | Dependencies
   deriving stock (Eq)
 
+-- | Accept the default RTS or Hadrian's exact dependency scan override.
+dependencyRtsArgs :: [String] -> Maybe [String]
+dependencyRtsArgs args = case dropWhile (not . isRtsMarker) args of
+  [] -> Just []
+  "+RTS" : "-O64M" : "-RTS" : rest
+    | not (any isRtsMarker rest) -> Just ["+RTS", "-O64M", "-RTS"]
+  _ -> Nothing
+  where
+    isRtsMarker arg = arg == "+RTS" || arg == "-RTS" || arg == "--RTS"
+
 -- | Entry point for the @ghc-shim@ executable.
 runShim :: IO ()
 runShim = do
@@ -175,17 +190,20 @@ runShim = do
     exitWith (ExitFailure 2)
 
   expanded <- expandArgs rawArgs 0
-  classified <- case expanded of
+  (classified, daemonRtsArgs) <- case expanded of
     Nothing -> execRealGhc realGhc rawArgs
     Just args -> do
       let mode = classifyGhcArgs args
-      rtsEnv <- lookupEnv "GHCRTS"
       case mode of
-        -- A live daemon cannot honor per-invocation RTS output or resource limits.
-        InterceptDependencies {}
-          | "+RTS" `elem` args || maybe False (not . null) rtsEnv ->
-              execRealGhc realGhc rawArgs
-        _ -> pure mode
+        InterceptDependencies {} -> do
+          rtsEnv <- lookupEnv "GHCRTS"
+          case dependencyRtsArgs rawArgs of
+            Just rtsArgs
+              | dependencyRtsArgs args == Just rtsArgs
+              , maybe True null rtsEnv ->
+                  pure (mode, rtsArgs)
+            _ -> execRealGhc realGhc rawArgs
+        _ -> pure (mode, [])
 
   (isScan, daemonArgs, topDirFlag, packageDbs, wayMask, dbMask) <- case classified of
     PassthroughToRealGhc -> execRealGhc realGhc rawArgs
@@ -218,7 +236,7 @@ runShim = do
         | isScan =
             show
               ( fingerprintString
-                  (show (baseKey, cwd, sort (filter (scanEnvironmentKey . fst) fullEnv), packageDbs))
+                  (show (baseKey, cwd, sort (filter (scanEnvironmentKey . fst) fullEnv), packageDbs, daemonRtsArgs))
               )
         | otherwise = baseKey
       sockPath = sockDir </> (sockKey ++ ".sock")
@@ -233,7 +251,7 @@ runShim = do
       effectiveTopDir <- case mbConfiguredTopDir of
         Just td -> pure (Just td)
         Nothing -> queryLibDirFromGhc realGhc
-      connectOrSpawnDaemon sockDir sockPath daemonCanon effectiveTopDir idleTimeout
+      connectOrSpawnDaemon sockDir sockPath daemonCanon effectiveTopDir idleTimeout daemonRtsArgs
 
   sock <- case mbSock of
     Just s -> pure s
@@ -504,8 +522,9 @@ classifyGhcArgs =
             step False noMoreRts Dependencies mbTop wayMask dbMask revDaemon revDbs inputs rest
         | isForbiddenFlag arg ->
             PassthroughToRealGhc
-        | arg == "-c"
-        , mode /= Dependencies ->
+        | arg == "-c" && mode == Dependencies ->
+            PassthroughToRealGhc
+        | arg == "-c" ->
             step
               False
               noMoreRts
@@ -943,8 +962,9 @@ connectOrSpawnDaemon ::
   FilePath ->
   Maybe FilePath ->
   String ->
+  [String] ->
   IO (Maybe SocketFd)
-connectOrSpawnDaemon sockDir sockPath daemonBin mbTopDir idleTimeout = do
+connectOrSpawnDaemon sockDir sockPath daemonBin mbTopDir idleTimeout daemonRtsArgs = do
   _ <- tryIOError do
     createDirectoryIfMissing True sockDir
     setFileMode sockDir 0o700
@@ -965,6 +985,7 @@ connectOrSpawnDaemon sockDir sockPath daemonBin mbTopDir idleTimeout = do
       ["--socket", sockPath]
         ++ maybe [] (\td -> ["--topdir", td]) mbTopDir
         ++ ["--idle-timeout", idleTimeout]
+        ++ daemonRtsArgs
 
     spawnDetachedDaemon logPath = do
       parentEnv <- getEnvironment
