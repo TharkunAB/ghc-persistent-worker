@@ -24,7 +24,10 @@ if [[ $action == prepare ]]; then
   trap 'rm -rf -- "$smoke"' EXIT
 
   "$script_dir/build.sh" "$real_ghc" "$release" >&2
-  printf 'module SmokeDep where\n' > "$smoke/SmokeDep.hs"
+  cat > "$smoke/SmokeDep.hs" <<'HS'
+module SmokeDep where
+{- An example pragma in documentation: {-# OPTIONS_GHC -optP-DTEST #-}. -}
+HS
   printf 'module Smoke where\nimport SmokeDep\n' > "$smoke/Smoke.hs"
   (
     cd "$smoke"

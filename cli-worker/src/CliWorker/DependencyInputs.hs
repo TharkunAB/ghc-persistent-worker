@@ -10,7 +10,7 @@ module CliWorker.DependencyInputs () where
 
 #if __GLASGOW_HASKELL__ == 1001
 import CliWorker.DependencyPackages (packageInputs)
-import Control.Exception (try)
+import Control.Exception (evaluate, try)
 import Control.Monad (guard)
 import Data.ByteString.Char8 qualified as BS
 import Data.Char (toLower)
@@ -20,6 +20,8 @@ import Data.Maybe (catMaybes, isJust, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Time.Clock.POSIX (POSIXTime)
+import GHC.Data.StringBuffer (hGetStringBuffer)
+import GHC.Driver.Config.Parser (initParserOpts, supportedLanguagePragmas)
 import GHC.Driver.IncludeSpecs (flattenIncludes)
 import GHC.Driver.Session (
   DynFlags (..),
@@ -30,7 +32,12 @@ import GHC.Driver.Session (
   pgm_P,
   showOpt,
   topDir,
+  xopt,
  )
+import GHC.LanguageExtensions.Type qualified as LangExt
+import GHC.Parser.Header (getOptions)
+import GHC.Types.SourceError (SourceError, initSourceErrorContext)
+import GHC.Types.SrcLoc (unLoc)
 import System.Directory (canonicalizePath, findExecutable)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (ExitSuccess))
@@ -159,7 +166,7 @@ refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs 
       plan <- case Map.lookup fullPath cachedPlans of
         Just existing@(FilePlan oldStamp _)
           | fileStamp == oldStamp -> pure (Just existing)
-        _ -> readPlan includeRoots fullPath fileStamp
+        _ -> readPlan includeRoots fullPath fileStamp isHeader
       case plan of
         Nothing -> pure Nothing
         Just filePlan@(FilePlan _ pathPlan) -> do
@@ -167,19 +174,34 @@ refreshDependencyInputs prior cwd argv dflags sources packageIncludes cppInputs 
           paths <- maybe (pure Nothing) stamps watched
           pure (Just ((file, paths), (fullPath, filePlan)))
 
-    readPlan includeRoots fullPath fileStamp = case fileStamp of
+    readPlan includeRoots fullPath fileStamp isHeader = case fileStamp of
       Just original@Present{} -> do
         contents <- tryIOError (BS.readFile fullPath)
         case contents of
           Right bytes -> do
+            unsupported <- checkPragmas isHeader fullPath bytes
             after <- stamp fullPath
-            if after /= Just original || hasUnsupportedPragma bytes
+            if after /= Just original || unsupported
               then pure Nothing
               else do
                 paths <- mapM (resolvePaths includeRoots fullPath) (scanIncludes bytes)
                 pure (Just (FilePlan fileStamp paths))
           Left _ -> pure (Just (FilePlan fileStamp Nothing))
       _ -> pure (Just (FilePlan fileStamp Nothing))
+
+    checkPragmas isHeader path bytes
+      | not ("options" `BS.isInfixOf` BS.map toLower bytes && "{-#" `BS.isInfixOf` bytes) = pure False
+      -- GHC reads options again after CPP or Unlit. Keep the raw check when
+      -- either phase could expose options absent from the original header.
+      | isHeader || any (`isSuffixOf` path) [".lhs", ".lhs-boot"] = pure (hasUnsupportedPragma bytes)
+      | otherwise = do
+          buf <- hGetStringBuffer path
+          let (_, options) = getOptions (initParserOpts dflags) (initSourceErrorContext dflags)
+                               (supportedLanguagePragmas dflags) buf path
+              args = map unLoc options
+              cpp = xopt LangExt.Cpp dflags || any (`elem` ["-cpp", "-XCPP"]) args
+              unsupported = any unsupportedSourceOption args || (cpp && hasUnsupportedPragma bytes)
+          either (const True) id <$> try @SourceError (evaluate unsupported)
 
     resolvePaths includeRoots fullPath directives = do
       let (quoted, angled) = partitionIncludes directives
@@ -299,10 +321,11 @@ hasUnsupportedPragma bytes =
       case BS.words pragma of
         directive : _
           | BS.map toLower directive `elem` ["options", "options_ghc"] ->
-              any (`BS.isInfixOf` pragma)
-                ["-pgm", "-optP", "-optF", "-fplugin", "-plugin-package",
-                 "-working-dir", "-F", "-I"]
+              any (unsupportedSourceOption . BS.unpack . BS.dropWhile (`elem` ['\'', '"'])) (BS.words pragma)
         _ -> False
+
+unsupportedSourceOption :: String -> Bool
+unsupportedSourceOption option = unsupportedFlag option || any (`isPrefixOf` option) ["-optP", "-I"]
 
 joinCppLines :: BS.ByteString -> BS.ByteString
 joinCppLines = BS.concat . go
