@@ -2,13 +2,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | File and toolchain inputs to a cached Makefile dependency scan.
-#if __GLASGOW_HASKELL__ == 1001
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 module CliWorker.DependencyInputs (DependencyInputs, refreshDependencyInputs, changedDependencyInputs, discoveredInputsPredateScan) where
 #else
 module CliWorker.DependencyInputs () where
 #endif
 
-#if __GLASGOW_HASKELL__ == 1001
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 import CliWorker.DependencyPackages (packageInputs)
 import Control.Exception (evaluate, try)
 import Control.Monad (guard)

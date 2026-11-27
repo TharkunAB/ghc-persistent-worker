@@ -9,7 +9,7 @@ module CliWorker.DependencyScan (
 
 import GHC.Utils.Logger (Logger)
 
-#if __GLASGOW_HASKELL__ == 1001
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 import CliWorker.DependencyInputs (DependencyInputs, changedDependencyInputs, discoveredInputsPredateScan, refreshDependencyInputs)
 import CliWorker.MappedAbi (mappedAbiFingerprint)
 import Control.Exception (bracket, finally)

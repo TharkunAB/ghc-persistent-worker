@@ -20,6 +20,54 @@ trap 'rm -rf "$BUILD_TMP"' EXIT
 LIBDIR=$("$REAL_GHC" --print-libdir)
 GHC_NUM_VER=$("$REAL_GHC" --numeric-version)
 
+DAEMON_GHC=$REAL_GHC
+DAEMON_MODE=dynamic
+DAEMON_FLAGS=(-dynamic -package ghc)
+
+# The Stage0 executable uses the bootstrap RTS. Its libdir provides the
+# package database with the API archive compiled by the bootstrap compiler.
+if [[ -n ${GHC_WORKER_STAGE0_BOOTSTRAP:-} ]]; then
+  if [[ $(uname -s) != Linux || ( $GHC_NUM_VER != 10.1 && $GHC_NUM_VER != 10.1.* ) ]]; then
+    echo "The static daemon build requires a Linux GHC 10.1 Stage0 target" >&2
+    exit 1
+  fi
+  DAEMON_GHC=$(realpath "$GHC_WORKER_STAGE0_BOOTSTRAP")
+  DAEMON_MODE=stage0-static
+  PACKAGE_DB=$(realpath "$LIBDIR/package.conf.d")
+  BOOT_PKG="$(dirname "$DAEMON_GHC")/ghc-pkg"
+  "$REAL_GHC" +RTS --info -RTS > "$BUILD_TMP/target-rts-info"
+  if ! python3 - "$BUILD_TMP/target-rts-info" "$("$DAEMON_GHC" --numeric-version)" <<'PYRTS'
+import ast
+from pathlib import Path
+import sys
+
+target = dict(ast.literal_eval(Path(sys.argv[1]).read_text().strip()))
+sys.exit(target.get("GHC version") != sys.argv[2] or target.get("RTS way") != "rts_thr")
+PYRTS
+  then
+    echo "The Stage0 target must use the specified bootstrap version's static threaded RTS" >&2
+    exit 1
+  fi
+  package_field() {
+    "$BOOT_PKG" --no-user-package-db --global-package-db="$PACKAGE_DB"       field --unit-id ghc-10.1-inplace "$1" --simple-output
+  }
+  if [[ $(package_field version) != 10.1 || $(package_field hs-libraries) != HSghc-10.1-inplace ]]; then
+    echo "Expected the ghc-10.1-inplace library in $PACKAGE_DB" >&2
+    exit 1
+  fi
+  DAEMON_ARCHIVE=$(realpath "$(package_field library-dirs)/libHSghc-10.1-inplace.a")
+  archive_digest() {
+    local line
+    line=$(sha256sum -- "$DAEMON_ARCHIVE") || return
+    printf '%s\n' "${line%% *}"
+  }
+  DAEMON_ARCHIVE_SHA256=$(archive_digest)
+  DAEMON_FLAGS=(
+    -static -optl-fuse-ld=gold -package-env - -clear-package-db
+    -package-db "$PACKAGE_DB" -package-id ghc-10.1-inplace
+  )
+fi
+
 COMMON_GHC_FLAGS=(
   -XGHC2021
   -XBlockArguments
@@ -58,11 +106,11 @@ echo "[build.sh] Building ghc-shim with $REAL_GHC ($GHC_NUM_VER)"
   "$SRC_DIR/app/shim/Main.hs" \
   -o "$BUILD_TMP/ghc-shim"
 
-echo "[build.sh] Building ghc-worker-daemon with $REAL_GHC ($GHC_NUM_VER)"
-"$REAL_GHC" \
+echo "[build.sh] Building ghc-worker-daemon with $DAEMON_GHC (target: $REAL_GHC)"
+"$DAEMON_GHC" \
   --make \
   -O2 \
-  -dynamic \
+  "${DAEMON_FLAGS[@]}" \
   -threaded \
   -rtsopts \
   "-with-rtsopts=-N -A64m -I2" \
@@ -73,7 +121,6 @@ echo "[build.sh] Building ghc-worker-daemon with $REAL_GHC ($GHC_NUM_VER)"
   -package directory \
   -package exceptions \
   -package filepath \
-  -package ghc \
   -package ghc-boot \
   -package process \
   -package stm \
@@ -87,6 +134,30 @@ echo "[build.sh] Building ghc-worker-daemon with $REAL_GHC ($GHC_NUM_VER)"
   -hidir "$BUILD_TMP/daemon-hi" \
   "$SRC_DIR/app/daemon/Main.hs" \
   -o "$BUILD_TMP/ghc-worker-daemon"
+
+if [[ $DAEMON_MODE == stage0-static ]]; then
+  if [[ $("$BUILD_TMP/ghc-worker-daemon" --ghc-api-version) != "$GHC_NUM_VER" ]]; then
+    echo "The daemon's linked GHC API version differs from target $GHC_NUM_VER" >&2
+    exit 1
+  fi
+  "$BUILD_TMP/ghc-worker-daemon" +RTS --info -RTS > "$BUILD_TMP/daemon-rts-info"
+  python3 - "$BUILD_TMP/target-rts-info" "$BUILD_TMP/daemon-rts-info" <<'PYRTS'
+import ast
+from pathlib import Path
+import sys
+
+target, daemon = [dict(ast.literal_eval(Path(path).read_text().strip())) for path in sys.argv[1:]]
+fields = ("GHC version", "RTS way", "Host platform", "Word size",
+          "Compiler unregisterised", "Tables next to code")
+for key in fields:
+    if key not in target or key not in daemon or target[key] != daemon[key]:
+        sys.exit(f"Stage0 daemon RTS ABI mismatch for {key}: target={target.get(key)}, daemon={daemon.get(key)}")
+PYRTS
+  if [[ $(archive_digest) != "$DAEMON_ARCHIVE_SHA256" ]]; then
+    echo "The Stage0 API archive changed during the build: $DAEMON_ARCHIVE" >&2
+    exit 1
+  fi
+fi
 
 # Install binaries via atomic rename in $OUT_DIR so active processes never hit ETXTBSY.
 install_atomic() {
@@ -117,6 +188,17 @@ write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc.libdir"
 write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc-shim.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc-shim.daemon"
 write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc-shim.libdir"
+
+{
+  printf 'daemon_build_mode=%s\n' "$DAEMON_MODE"
+  printf 'daemon_build_compiler=%s\n' "$DAEMON_GHC"
+  printf 'daemon_build_compiler_version=%s\n' "$("$DAEMON_GHC" --numeric-version)"
+  if [[ $DAEMON_MODE == stage0-static ]]; then
+    printf 'daemon_ghc_package_db=%s\n' "$PACKAGE_DB"
+    printf 'daemon_ghc_archive=%s\n' "$DAEMON_ARCHIVE"
+    printf 'daemon_ghc_archive_sha256=%s\n' "$DAEMON_ARCHIVE_SHA256"
+  fi
+} > "$OUT_DIR/worker-build-metadata"
 
 # Symlink companion toolchain binaries (ghc-pkg, hsc2hs, hpc, hp2ps, haddock, runghc)
 # so TEST_HC=$OUT_DIR/ghc, Hadrian, and `cabal --with-compiler=$OUT_DIR/ghc`

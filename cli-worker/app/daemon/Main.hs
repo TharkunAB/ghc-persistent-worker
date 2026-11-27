@@ -2,6 +2,7 @@ module Main (main) where
 
 import CliWorker.Daemon (DaemonConfig (..), runDaemon)
 import CliWorker.Socket (ignoreSigPipe)
+import GHC.Version (cProjectVersion)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
@@ -32,9 +33,11 @@ main = do
   hSetBuffering stdout LineBuffering
   hSetBuffering stderr LineBuffering
   args <- getArgs
-  case parseArgs args of
-    Left err -> do
-      hPutStrLn stderr ("ghc-worker-daemon: " ++ err)
-      exitFailure
-    Right cfg ->
-      runDaemon cfg
+  case args of
+    ["--ghc-api-version"] -> putStrLn cProjectVersion
+    _ -> case parseArgs args of
+      Left err -> do
+        hPutStrLn stderr ("ghc-worker-daemon: " ++ err)
+        exitFailure
+      Right cfg ->
+        runDaemon cfg

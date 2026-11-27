@@ -67,6 +67,21 @@ Build both executables and a ready-to-use toolchain wrapper directory against an
 companion files, and symlinks sibling tools (`ghc-pkg`, `hsc2hs`, `hpc`, `hp2ps`, `haddock`,
 `runghc`, `unlit`).
 
+To build a Stage0 worker against the same static GHC API as a retained GHC
+10.1 compiler on Linux, set `GHC_WORKER_STAGE0_BOOTSTRAP` to the compiler that
+built the Stage0 package database. The build requires GNU gold and checks
+the API version and RTS ABI.
+
+```bash
+GHC_WORKER_STAGE0_BOOTSTRAP=/path/to/ghc-9.14.1 \
+  ./cli-worker/release.sh prepare --build-root /path/to/private-releases \
+  /path/to/hadrian/_build/stage0/bin/ghc
+```
+
+The release metadata records the daemon build compiler, archive path, and
+archive SHA-256 digest. The wrapper targets the supplied Stage0 compiler.
+Leave the variable unset to use the standard dynamic build.
+
 ## Local releases
 
 Use a common build root when building from several worktrees. Prepare a release

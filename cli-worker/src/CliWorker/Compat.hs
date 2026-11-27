@@ -50,7 +50,7 @@ import GHC.Utils.Panic (throwGhcExceptionIO)
 import System.FilePath ((-<.>))
 import System.OsPath (unsafeEncodeUtf)
 
-#if MIN_VERSION_GLASGOW_HASKELL(9,15,0,0)
+#if MIN_VERSION_ghc(9,15,0)
 import GHC (ModIface_ (mi_module))
 import GHC.Driver.Downsweep (
   SummariseResult (..),
@@ -76,7 +76,7 @@ import System.Directory (doesFileExist)
 #endif
 
 -- | Cached external package databases for GHC versions without 'UnitIndexCache'.
-#if MIN_VERSION_GLASGOW_HASKELL(9,15,0,0)
+#if MIN_VERSION_ghc(9,15,0)
 data UnitDbCache = UnitDbCache
 
 -- | Initial empty database cache.

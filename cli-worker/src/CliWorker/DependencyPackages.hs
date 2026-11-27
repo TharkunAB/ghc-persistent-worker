@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 
 -- | Inputs to GHC's default package database and package environment search.
-#if __GLASGOW_HASKELL__ == 1001
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 module CliWorker.DependencyPackages (
   packageInputs,
 ) where
@@ -9,7 +9,7 @@ module CliWorker.DependencyPackages (
 module CliWorker.DependencyPackages () where
 #endif
 
-#if __GLASGOW_HASKELL__ == 1001
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 import Control.Applicative ((<|>))
 import Control.Monad.Trans.Maybe (runMaybeT)
 import GHC.Driver.Session (DynFlags (..), PackageDBFlag (..), PkgDbRef (..), programName, versionedAppDir, versionedFilePath)

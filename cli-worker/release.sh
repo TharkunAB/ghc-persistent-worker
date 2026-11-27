@@ -45,7 +45,7 @@ HS
   (
     cd "$smoke"
     unset GHC_WORKER_REAL_GHC GHC_WORKER_DAEMON GHC_WORKER_LIBDIR
-    unset GHC_WORKER_STRICT GHC_WORKER_DEPS_ONLY GHC_WORKER_TRACE_DEPS
+    unset GHC_WORKER_STRICT GHC_WORKER_DEPS_ONLY GHC_WORKER_TRACE_DEPS GHC_WORKER_CPP_CACHE
     unset GHC_ENVIRONMENT GHC_PACKAGE_PATH GHCRTS
     export GHC_WORKER_SOCKET_DIR="$smoke/socket"
     export GHC_WORKER_IDLE_TIMEOUT=15
@@ -157,6 +157,7 @@ HS
     printf 'compiler_sha256=%s\n' "$compiler_sha256"
     printf 'compiler=%s\nversion=%s\n' "$real_ghc" "$version"
     printf 'libdir=%s\n' "$(cat "$release/ghc.libdir")"
+    cat "$release/worker-build-metadata"
     printf 'worker_revision=%s\n' "$(git -C "$script_dir" rev-parse HEAD)"
     if [[ -n $(git -C "$script_dir" status --porcelain --untracked-files=normal) ]]; then
       printf 'worker_source_modified=yes\n'
