@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Activate `ad8a24f` for shared Stage0 GHC 10.1.20261127
+  (`cafe7121a8e6`). With the optional CPP cache populated, the
+  943-module fresh-daemon scan took 4.067 s versus 5.548 s with
+  `2baf1e8` and 8.727 s stock. The worker medians use four alternating
+  pairs. Warm edits took 0.447 s versus 0.459 s on the preceding
+  worker and 8.461 s in one stock control. Outputs and diagnostics
+  matched, and the packaged release passed compile-check fallback.
+  Set `GHC_WORKER_POSITIVE_CPP_CACHE` to enable the new cache.
+
 - Add the optional CPP dependency cache for compatible GHC 10.1 builds.
   A separate Stage0 API companion can supply the two required API hooks
   for a retained compiler. With the matching source and bootstrap,
@@ -17,8 +26,8 @@
   Makefiles, backups and diagnostics matched stock. Ordinary GHC took
   7.582 s in one control. A separate ordinary-toolchain worker build
   passed dependency, compile-check and fallback smoke with the new
-  capability omitted. The shared selector stays on `2baf1e8` while the
-  private GHC API overlay awaits release packaging and qualification.
+  capability omitted. The shared selector stayed on `2baf1e8` during
+  private overlay qualification.
 
 - Qualify a private positive CPP dependency cache with a native GHC
   API overlay. On the exact 943-module dependency command, four fresh
