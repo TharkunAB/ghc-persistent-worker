@@ -2,6 +2,16 @@
 
 ## 2026-11-27
 
+- Activate `7d77754` on shared Stage0 GHC 10.1.20261127
+  (`cafe7121a8e6`). The exact packaged worker took 5.138 s versus
+  5.338 s on `3c6ed41` for the first 943-module request against a
+  nearly full store. It won three of four alternating pairs.
+  Median daemon CPU fell from 5.35 s to 5.05 s. A fresh restart
+  after admission took 3.787 s versus 3.950 s. Normal populated
+  controls took 3.838 s versus 4.013 s over two pairs. Stock GHC
+  took 8.278 s at the median of two controls. Outputs matched,
+  and normal release smoke passed. The cache remains version 3.
+
 - Reuse the validated positive CPP cache decode if the bytes read
   under the writer lock match the request's snapshot. Decode and merge
   from the latest bytes when another writer replaces the file. On the
