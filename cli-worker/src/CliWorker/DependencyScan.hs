@@ -222,7 +222,9 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
             guard (reusable && not (affected ms))
             prior <- Map.lookup (mkNodeKey node) oldRows
             prior <$ guard (matches node ms prior)
-          dirty = [ (node, ms) | (node, ms) <- nodes, Nothing <- [reuse node ms] ]
+          -- Rendering and assembly must use the same row reuse decision.
+          plannedRows = [(node, ms, reuse node ms) | (node, ms) <- nodes]
+          dirty = [(node, ms) | (node, ms, Nothing) <- plannedRows]
           render flags requested = do
             let fragment = mkModuleGraph (map fst requested)
                 order = [ (mkNodeKey node, start)
@@ -262,14 +264,14 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
       let newHeaders = Map.union (Map.fromList headers) (Map.map (const []) hits)
           certified = Set.fromList
             [ key | (node, []) <- headers, Just key <- [Map.lookup node keys] ]
-      rows <- MaybeT $ pure $ traverse (\(node, ms) -> do
+      rows <- MaybeT $ pure $ traverse (\(node, ms, planned) -> do
         let key = mkNodeKey node
-        cached <- case reuse node ms of
+        cached <- case planned of
           Just prior -> Just prior
           Nothing -> CachedRows (GHC.ms_hs_hash ms) (sourceRowLocation ms) <$> Map.lookup key starts
                        <*> pure (dependencies node) <*> Map.lookup key newHeaders
                        <*> Map.lookup key markerPaths <*> Map.lookup key newRows
-        pure (key, cached)) nodes
+        pure (key, cached)) plannedRows
       afterOld <- liftIO (inputs (Just before) previousSources oldHeaders) >>= require "bypass: input snapshot unavailable after scan"
       check "bypass: inputs changed during scan" (afterOld == before)
       let discovered = Set.toList (Set.fromList (sources ++ map (msHsFilePath . snd) nodes))
