@@ -18,6 +18,10 @@ BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ghc-cli-worker-build.XXXXXX")
 trap 'rm -rf "$BUILD_TMP"' EXIT
 
 LIBDIR=$("$REAL_GHC" --print-libdir)
+GLOBAL_PACKAGE_DB=$("$REAL_GHC" --print-global-package-db 2>/dev/null) || GLOBAL_PACKAGE_DB=
+if [[ $GLOBAL_PACKAGE_DB != /* || $GLOBAL_PACKAGE_DB == *$'\n'* ]]; then
+  GLOBAL_PACKAGE_DB=
+fi
 GHC_NUM_VER=$("$REAL_GHC" --numeric-version)
 "$REAL_GHC" --info > "$BUILD_TMP/target-info"
 TARGET_ARCH=$(sed -n 's/.*("target arch string","\([[:alnum:]_]*\)").*/\1/p' "$BUILD_TMP/target-info")
@@ -193,11 +197,13 @@ write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc.daemon"
 write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc.libdir"
 write_cfg_atomic "$PKG_SUBDIR" "$OUT_DIR/ghc.pkg-subdir"
+write_cfg_atomic "$GLOBAL_PACKAGE_DB" "$OUT_DIR/ghc.global-package-db"
 
 write_cfg_atomic "$REAL_GHC" "$OUT_DIR/ghc-shim.real-ghc"
 write_cfg_atomic "$OUT_DIR/ghc-worker-daemon" "$OUT_DIR/ghc-shim.daemon"
 write_cfg_atomic "$LIBDIR" "$OUT_DIR/ghc-shim.libdir"
 write_cfg_atomic "$PKG_SUBDIR" "$OUT_DIR/ghc-shim.pkg-subdir"
+write_cfg_atomic "$GLOBAL_PACKAGE_DB" "$OUT_DIR/ghc-shim.global-package-db"
 
 {
   printf 'daemon_build_mode=%s\n' "$DAEMON_MODE"

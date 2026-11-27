@@ -23,6 +23,7 @@ import CliWorker.Socket (
   sendRequest,
   withExclusiveFlock,
  )
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Exception (
   Exception (displayException),
@@ -38,7 +39,7 @@ import Control.Monad (filterM, when)
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
 import Data.Char (isSpace)
-import Data.List (isPrefixOf, isSuffixOf, sort, stripPrefix)
+import Data.List (dropWhileEnd, isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Word (Word64)
@@ -66,7 +67,7 @@ import System.Environment (
   lookupEnv,
  )
 import System.Exit (ExitCode (..), exitWith)
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (isAbsolute, takeDirectory, (</>))
 import System.IO (
   IOMode (AppendMode, ReadMode),
   hClose,
@@ -230,11 +231,16 @@ runShim = do
       selectedEnv = case packageEnvironment of
         Just selected -> Just selected
         Nothing -> lookup "GHC_ENVIRONMENT" fullEnv
-  (userRoot, userDbs) <-
+  (userRoot, watchedDbs) <-
     if isScan
       then pure (Nothing, [])
       else do
         let customTool = any (\name -> lookup name fullEnv /= Nothing) ["GHC_WORKER_REAL_GHC", "GHC_WORKER_LIBDIR"]
+        when (customTool || topDirFlag /= Nothing) (execRealGhc realGhc rawArgs)
+        mbGlobalDb <- readFirstLine (selfExe ++ ".global-package-db")
+        globalDb <- case mbGlobalDb of
+          Just path | isAbsolute path -> pure path
+          _ -> execRealGhc realGhc rawArgs
         packagePath <-
           compileUserDbs
             selfExe
@@ -243,7 +249,8 @@ runShim = do
             userDb
             (customTool || topDirFlag /= Nothing)
             (lookup "GHC_PACKAGE_PATH" fullEnv /= Nothing)
-        maybe (execRealGhc realGhc rawArgs) pure packagePath
+        (root, userDbs) <- maybe (execRealGhc realGhc rawArgs) pure packagePath
+        pure (root, globalDb : userDbs)
 
   daemonBin <- resolveDaemonBin selfExe
   daemonCanon <- canonicalizeOrKeep daemonBin
@@ -260,7 +267,7 @@ runShim = do
       dbOps
       userRoot
       (lookup "XDG_DATA_HOME" fullEnv)
-      (packageDbs ++ userDbs)
+      (packageDbs ++ watchedDbs)
   -- A scan daemon inherits its request environment. Keep its package lookup,
   -- preprocessor and working directory separate from concurrent -c jobs.
   let sockKey
@@ -501,6 +508,7 @@ classifyGhcArgs =
     step inRts noMoreRts mode mbTop wayMask dbMask revDaemon revDbs inputs = \case
       []
         | mode == SingleCompile
+        , not (any unsupportedCompiledPackageFlag revDaemon)
         , [singleInput] <- inputs
         , isHaskellSource singleInput ->
             InterceptSingleCompile
@@ -527,7 +535,10 @@ classifyGhcArgs =
             step True False mode mbTop wayMask dbMask revDaemon revDbs inputs rest
         | arg == "--" ->
             let allInputs = reverse inputs ++ filter (not . null) rest
-             in if mode == SingleCompile && length allInputs == 1 && all isHaskellSource allInputs
+             in if mode == SingleCompile
+                  && not (any unsupportedCompiledPackageFlag revDaemon)
+                  && length allInputs == 1
+                  && all isHaskellSource allInputs
                   then
                     InterceptSingleCompile
                       { caDaemonArgs = reverse revDaemon ++ ("--" : rest)
@@ -664,7 +675,7 @@ classifyGhcArgs =
               (db : revDbs)
               inputs
               rest1
-        | "-package-db=" `isPrefixOf` arg ->
+        | Just db <- joinedPackageValue "-package-db" arg <|> joinedPackageValue "-package-conf" arg ->
             step
               False
               noMoreRts
@@ -673,28 +684,9 @@ classifyGhcArgs =
               wayMask
               dbMask
               (arg : revDaemon)
-              (drop 12 arg : revDbs)
+              (db : revDbs)
               inputs
               rest
-        | "-package-conf=" `isPrefixOf` arg ->
-            step
-              False
-              noMoreRts
-              mode
-              mbTop
-              wayMask
-              dbMask
-              (arg : revDaemon)
-              (drop 14 arg : revDbs)
-              inputs
-              rest
-        | any (`isPrefixOf` arg) ["-package-db", "-package-conf"]
-        , arg `notElem` ["-package-db", "-package-conf"] ->
-            PassthroughToRealGhc
-        | "-package-env" `isPrefixOf` arg
-        , arg /= "-package-env"
-        , not ("-package-env=" `isPrefixOf` arg) ->
-            PassthroughToRealGhc
         | Set.member arg sepFlags ->
             case rest of
               val : rest1 ->
@@ -725,6 +717,29 @@ classifyGhcArgs =
               rest
         | otherwise ->
             step False noMoreRts mode mbTop wayMask dbMask (arg : revDaemon) revDbs (arg : inputs) rest
+
+-- | Match the equals and joined-space forms while retaining the original argv.
+-- GHC trims the flag suffix before removing an optional equals sign.
+joinedPackageValue :: String -> String -> Maybe String
+joinedPackageValue flag arg = do
+  suffix <- stripPrefix flag arg
+  case suffix of
+    first : _
+      | first == '=' || isSpace first ->
+          case dropWhileEnd isSpace (dropWhile isSpace suffix) of
+            "" -> Nothing
+            "=" -> Nothing
+            '=' : value -> Just value
+            value -> Just value
+    _ -> Nothing
+
+-- | Delegate other attached package arguments when the compile key cannot
+-- identify the database they select. The scan validates its own inputs.
+unsupportedCompiledPackageFlag :: String -> Bool
+unsupportedCompiledPackageFlag arg =
+  any unsupported ["-package-db", "-package-conf", "-package-env"]
+  where
+    unsupported flag = flag `isPrefixOf` arg && arg /= flag && joinedPackageValue flag arg == Nothing
 
 isHaskellSource :: FilePath -> Bool
 isHaskellSource path =
@@ -938,11 +953,11 @@ packageInputs = go [] True Nothing
       [] -> (reverse ops, user, packageEnv)
       "-package-env" : value : rest -> go ops user (Just value) rest
       arg : rest
-        | Just value <- stripPrefix "-package-env=" arg -> go ops user (Just value) rest
+        | Just value <- joinedPackageValue "-package-env" arg -> go ops user (Just value) rest
         | arg `elem` ["-package-db", "-package-conf"]
         , _ : remaining <- rest ->
             go ("path" : ops) user packageEnv remaining
-        | any (`isPrefixOf` arg) ["-package-db=", "-package-conf="] ->
+        | Just _ <- joinedPackageValue "-package-db" arg <|> joinedPackageValue "-package-conf" arg ->
             go ("path" : ops) user packageEnv rest
         | arg `elem` ["-clear-package-db", "-no-user-package-db", "-no-user-package-conf"] ->
             go (arg : ops) False packageEnv rest

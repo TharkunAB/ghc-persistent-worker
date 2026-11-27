@@ -101,6 +101,20 @@ HS
       cmp initial-dependencies deps
       rm deps
 
+      # Hadrian supplies each of these options as one argument.
+      global_package_db=$(<"$release/ghc.global-package-db")
+      [[ -n $global_package_db ]]
+      joined_scan=("-package-env -" "-package-db $global_package_db" -M -no-user-package-db -dep-suffix '' -dep-makefile deps Smoke.hs)
+      "$real_ghc" "${joined_scan[@]}" +RTS -O64M -RTS >&2
+      mv deps stock-joined-dependencies
+      "$release/ghc" "${joined_scan[@]}" +RTS -O64M -RTS 2>joined-full.trace
+      check_trace full joined-full.trace
+      cmp stock-joined-dependencies deps
+      "$release/ghc" "${joined_scan[@]}" +RTS -O64M -RTS 2>joined-hit.trace
+      check_trace hit joined-hit.trace
+      cmp stock-joined-dependencies deps
+      rm deps
+
       printf 'module Smoke where\n' > Smoke.hs
       "$real_ghc" "${scan_flags[@]}" >&2
       if cmp -s initial-dependencies deps; then
