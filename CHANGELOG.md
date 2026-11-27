@@ -2,6 +2,20 @@
 
 ## 2026-11-27
 
+- Activate `ae823a7` for the local GHC 10 Stage0 and Stage1 workers.
+  On a linked GHC rebuild after an edit to `GHC.Utils.Misc`, using the
+  worker to check up-to-date modules reduced median wall time from
+  32.050 s to 25.985 s (18.9%) over two matched edits. Both arms used
+  the same dependency scanner. Stock GHC produced byte-identical objects,
+  interfaces, libraries and compiler executables. Each immediate no-op ran
+  zero compile, scan or link actions.
+
+  On a warm 956-module dependency scan after one import edit, Stage0 took
+  0.591 s versus 10.595 s stock (three runs), and Stage1 took 0.624 s
+  versus 24.455 s stock (two runs). The previous workers took 0.592 s
+  and 0.610 s, respectively, with one previous-worker sample at Stage1.
+  Each versioned release contains its timings and qualification results.
+
 - Add opt-in check-only compilation on GHC 10.1. The worker completes
   up-to-date single-file checks. Stock GHC compiles every changed object.
   Release preparation verifies both paths before advertising the capability
