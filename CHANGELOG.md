@@ -2,6 +2,10 @@
 
 ## 2026-11-27
 
+- Add opt-in reuse of decoded interfaces in check-only requests with the
+  GHC interface read hook. Each lookup compares the complete file contents.
+  A changed interface goes through the ordinary decoder.
+
 - Activate `ae823a7` for the local GHC 10 Stage0 and Stage1 workers.
   On a linked GHC rebuild after an edit to `GHC.Utils.Misc`, using the
   worker to check up-to-date modules reduced median wall time from

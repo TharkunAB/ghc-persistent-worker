@@ -76,6 +76,18 @@ The dependency scan option `HADRIAN_DEPENDENCY_WORKER` is independent.
 Release preparation checks an up-to-date module and a source edit before
 it writes `compile_check_only=yes` to the release metadata.
 
+If the stage compiler provides `GHC.Driver.Hooks.readIfaceHook`, set
+`GHC_WORKER_CHECK_IFACE_CACHE=1` to retain decoded interfaces between
+check-only requests. GHC reads the file and checks its header each time.
+The daemon reuses an interface only when the complete file bytes, profile,
+requested module and path match a previous decode in the same name cache.
+Each daemon retains at most 512 interfaces and 32 MiB of input bytes.
+Decoded objects also use heap space.
+
+`build.sh` detects the hook in the target GHC API package and records
+`iface_cache_hook=yes` or `no` in the build metadata. When building
+with Cabal against a compiler that has the hook, pass `-fiface-cache-hook`.
+
 ## Build
 
 Build both executables and a ready-to-use toolchain wrapper directory against any GHC binary:
@@ -170,6 +182,8 @@ scans and does not measure native compilation or memory.
   configured GHC. Supported `-M` scans use the worker by default in either mode.
 - `GHC_WORKER_CHECK_ONLY`: Set to `1` to use the daemon for recompilation
   checks on GHC 10.1. `GHC_WORKER_DEPS_ONLY=1` takes precedence.
+- `GHC_WORKER_CHECK_IFACE_CACHE`: Set to `1` to reuse decoded interfaces
+  during check-only requests when the worker was built with the interface hook.
 - `GHC_WORKER_TRACE_DEPS`: Set to `1` to report the dependency scan decision.
   Trace lines start with `ghc-worker-deps:` and report `full`, `partial`, `hit`,
   or `bypass`.

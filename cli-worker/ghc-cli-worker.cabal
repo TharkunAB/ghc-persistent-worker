@@ -10,6 +10,11 @@ copyright: 2026 Tharkun AB and Matthias Pall Gissurarson
 category: Development
 build-type: Simple
 
+flag iface-cache-hook
+  description: Build with GHC.Driver.Hooks.readIfaceHook from the GHC fork.
+  default: False
+  manual: True
+
 common warnings
   ghc-options:
     -Wall
@@ -58,6 +63,9 @@ library
     CliWorker.DependencyScan
     CliWorker.MappedAbi
 
+  if flag(iface-cache-hook)
+    cpp-options: -DGHC_WORKER_IFACE_CACHE
+    other-modules: CliWorker.InterfaceCache
   build-depends:
     base >=4.20 && <5,
     bytestring,

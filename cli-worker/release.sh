@@ -46,6 +46,7 @@ HS
     cd "$smoke"
     unset GHC_WORKER_REAL_GHC GHC_WORKER_DAEMON GHC_WORKER_LIBDIR
     unset GHC_WORKER_STRICT GHC_WORKER_DEPS_ONLY GHC_WORKER_CHECK_ONLY GHC_WORKER_TRACE_DEPS GHC_WORKER_CPP_CACHE
+    unset GHC_WORKER_CHECK_IFACE_CACHE
     unset GHC_ENVIRONMENT GHC_PACKAGE_PATH GHCRTS
     export GHC_WORKER_SOCKET_DIR="$smoke/socket"
     export GHC_WORKER_IDLE_TIMEOUT=15
@@ -199,6 +200,12 @@ SH
       "$real_ghc" "${flags[@]}" > expected.out 2> expected.err
       cp -p Check.o initial.o
       cp -p Check.hi initial.hi
+      if grep -Fxq 'iface_cache_hook=yes' "$release/worker-build-metadata"; then
+        export GHC_WORKER_CHECK_IFACE_CACHE=1
+        check-worker/ghc "${flags[@]}" > check.out 2> check.err
+        cmp expected.out check.out
+        cmp expected.err check.err
+      fi
       check-worker/ghc "${flags[@]}" > check.out 2> check.err
       cmp expected.out check.out
       cmp expected.err check.err

@@ -16,6 +16,10 @@ import CliWorker.Compat (
   mkRequestUnitEnv,
  )
 import CliWorker.DependencyScan (DependencyScanner, newDependencyScanner, scanDependencies)
+#ifdef GHC_WORKER_IFACE_CACHE
+import CliWorker.InterfaceCache (newInterfaceCache, reuseInterface)
+import GHC.Driver.Hooks (readIfaceHook)
+#endif
 import CliWorker.Socket (
   CompileRequest (..),
   CompileResponse (..),
@@ -216,6 +220,7 @@ data WorkerState = WorkerState
   , wsInterp :: !(TVar (Maybe Interp))
   , wsInitialEnv :: !(Map String (Maybe String))
   , wsScanner :: !DependencyScanner
+  , wsCheckEnv :: !CheckEnv
   , wsGate :: !CohortGate
   }
 
@@ -244,6 +249,7 @@ newWorkerState :: Maybe FilePath -> IO WorkerState
 newWorkerState mbTopDir = do
   wsBaseEnv <- initHscEnv mbTopDir
   wsScanner <- newDependencyScanner mbTopDir
+  wsCheckEnv <- newCheckEnv wsBaseEnv
   wsUnitLock <- newMVar emptyUnitDbCache
   wsUnitCache <- newTVarIO Map.empty
   wsInterp <- newTVarIO (hsc_interp wsBaseEnv)
@@ -263,6 +269,7 @@ newWorkerState mbTopDir = do
       , wsInterp
       , wsInitialEnv
       , wsScanner
+      , wsCheckEnv
       , wsGate
       }
 
@@ -582,6 +589,23 @@ checkCompileEnv env =
 checkCompileEnv = id
 #endif
 
+-- | Configure a check-only request in its working directory and environment.
+type CheckEnv = FilePath -> [(String, String)] -> HscEnv -> HscEnv
+
+-- | Share the decoded interface cache across checks in this daemon.
+newCheckEnv :: HscEnv -> IO CheckEnv
+#ifdef GHC_WORKER_IFACE_CACHE
+newCheckEnv baseEnv = do
+  cache <- newInterfaceCache (hsc_NC baseEnv)
+  pure $ \cwd envPairs env ->
+    let checked = checkCompileEnv env
+     in if lookup "GHC_WORKER_CHECK_IFACE_CACHE" envPairs == Just "1"
+          then checked {hsc_hooks = (hsc_hooks checked) {readIfaceHook = Just (reuseInterface cache cwd)}}
+          else checked
+#else
+newCheckEnv _ = pure $ \_ _ -> checkCompileEnv
+#endif
+
 runCompile ::
   WorkerState ->
   FilePath ->
@@ -660,7 +684,9 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
                   }
 
         reqHscEnv0 <- case mbCachedInterp of
-          _ | checkOnly -> pure (checkCompileEnv (seedEnv {hsc_interp = Nothing}))
+          _
+            | checkOnly ->
+                pure (ws.wsCheckEnv cwd envPairs (seedEnv {hsc_interp = Nothing}))
           Just _ -> pure seedEnv
           Nothing -> do
             sessRef <- newIORef seedEnv

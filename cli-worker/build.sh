@@ -119,6 +119,20 @@ echo "[build.sh] Building ghc-shim with $REAL_GHC ($GHC_NUM_VER)"
   -o "$BUILD_TMP/ghc-shim"
 
 echo "[build.sh] Building ghc-worker-daemon with $DAEMON_GHC (target: $REAL_GHC)"
+# The fork and stock GHC have the same version. Probe the API used by the daemon.
+iface_cache_hook=no
+if [[ $GHC_NUM_VER == 10.1 || $GHC_NUM_VER == 10.1.* ]]; then
+  cat > "$BUILD_TMP/CheckIfaceHook.hs" <<'HS'
+{-# LANGUAGE NoImplicitPrelude #-}
+module CheckIfaceHook (readIfaceHook) where
+import GHC.Driver.Hooks (readIfaceHook)
+HS
+  if "$DAEMON_GHC" "${DAEMON_FLAGS[@]}" -fno-code -v0 "$BUILD_TMP/CheckIfaceHook.hs" \
+      > "$BUILD_TMP/check-iface-hook.log" 2>&1; then
+    DAEMON_FLAGS+=(-DGHC_WORKER_IFACE_CACHE)
+    iface_cache_hook=yes
+  fi
+fi
 "$DAEMON_GHC" \
   --make \
   -O2 \
@@ -207,6 +221,7 @@ write_cfg_atomic "$GLOBAL_PACKAGE_DB" "$OUT_DIR/ghc-shim.global-package-db"
 
 {
   printf 'daemon_build_mode=%s\n' "$DAEMON_MODE"
+  printf 'iface_cache_hook=%s\n' "$iface_cache_hook"
   printf 'daemon_build_compiler=%s\n' "$DAEMON_GHC"
   printf 'daemon_build_compiler_version=%s\n' "$("$DAEMON_GHC" --numeric-version)"
   if [[ $DAEMON_MODE == stage0-static ]]; then
