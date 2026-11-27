@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Reuse the validated positive CPP cache decode if the bytes read
+  under the writer lock match the request's snapshot. Decode and merge
+  from the latest bytes when another writer replaces the file. On the
+  exact 943-module scan with a nearly full store, the median admission
+  took 6.396 s versus 6.887 s on the shared v3 release in four
+  alternating pairs. Daemon CPU fell from 6.91 s to 6.35 s. The
+  candidate passed stock parity, capacity, concurrent-writer and
+  valid-store replacement checks in jobs 7384 and 7385.
+
 - Activate worker `3c6ed41` on shared Stage0 GHC 10.1.20261127
   (`cafe7121a8e6`). After a request against a nearly full positive CPP
   store, the median 943-module restart took 4.981 s versus 7.871 s on

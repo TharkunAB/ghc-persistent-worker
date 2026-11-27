@@ -336,7 +336,7 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
               , let markers = Map.restrictKeys newMarkers paths
               , Just key <- [positiveCppKey context salt ms owner markers]]
             Nothing -> Map.empty
-          cppEntries = maybe Map.empty (\(_, _, entries) -> entries) positive
+          cppEntries = maybe Map.empty (\(_, _, snapshot) -> positiveEntries snapshot) positive
           cppHits = Map.mapMaybe (\(key, markers) -> do
             paths <- Map.lookup key cppEntries
             paths <$ guard (validPositivePaths markers paths)) cppKeys
@@ -408,13 +408,13 @@ scanDependencies (DependencyScanner libdir state abiHash) logger args@("-M" : op
         mapM_ snd (reverse analysisDiagnostics)
 #ifdef GHC_WORKER_CPP_MACRO_HEADER
         case positive of
-          Just (path, _, _) -> do
+          Just (path, _, snapshot) -> do
             let entries = Map.fromList
                   [(key, paths) | (node, (key, paths)) <- Map.toList positiveRows
                     , Just (_, known) <- [Map.lookup node markerInfo]
                     , validPositivePaths (Map.restrictKeys newMarkers known) paths]
             unless (entries `Map.isSubmapOf` cppEntries) $
-              writePositiveCppCache path entries
+              writePositiveCppCache path snapshot entries
           Nothing -> pure ()
 #endif
         case cache of
@@ -684,10 +684,18 @@ writeCppCache path certified previous = do
     pure ()
 
 #ifdef GHC_WORKER_CPP_MACRO_HEADER
+type PositiveCppEntries = Map.Map BS.ByteString [FilePath]
+
+-- | A validated store and the exact bytes read for this request.
+data PositiveCppSnapshot = PositiveCppSnapshot
+  { positiveBytes :: !(Maybe BS.ByteString)
+  , positiveEntries :: !PositiveCppEntries
+  }
+
 -- | Read the private, bounded positive CPP store.
 openPositiveCppCache ::
   IORef (Maybe (Maybe Fingerprint)) -> FilePath -> Maybe FilePath -> [String] ->
-  Maybe FilePath -> IO (Maybe (FilePath, Fingerprint, Map.Map BS.ByteString [FilePath]))
+  Maybe FilePath -> IO (Maybe (FilePath, Fingerprint, PositiveCppSnapshot))
 openPositiveCppCache abiHash root libdir args directory = case directory of
   Just path | isAbsolute path -> do
     result <- tryIOError $ runMaybeT do
@@ -711,18 +719,24 @@ openPositiveCppCache abiHash root libdir args directory = case directory of
         Nothing -> pure Nothing
         Just known -> do
           let file = path </> "positive-cpp-v3.cache"
-          entries <- readPositiveCppCache file
-          pure $ (file, fingerprintString (show (known, root, libdir, args)),) <$> entries
+          loaded <- readPositiveCppBytes file
+          pure $ do
+            entries <- decodePositiveCppCache loaded
+            let snapshot = PositiveCppSnapshot (either (const Nothing) Just loaded) entries
+            pure (file, fingerprintString (show (known, root, libdir, args)), snapshot)
 
--- | Accept only bounded, well-formed records from the private cache.
-readPositiveCppCache :: FilePath -> IO (Maybe (Map.Map BS.ByteString [FilePath]))
-readPositiveCppCache path = do
+-- | Read at most the cache limit plus one byte without following a known symlink.
+readPositiveCppBytes :: FilePath -> IO (Either IOError BS.ByteString)
+readPositiveCppBytes path = do
   status <- tryIOError (getSymbolicLinkStatus path)
-  loaded <- case status of
+  case status of
     Right info | isRegularFile info ->
       tryIOError (withBinaryFile path ReadMode (`BS.hGet` (cppCacheLimit + 1)))
     _ -> pure (BS.empty <$ status)
-  pure $ case loaded of
+
+-- | Accept only bounded, well-formed records from the private cache.
+decodePositiveCppCache :: Either IOError BS.ByteString -> Maybe PositiveCppEntries
+decodePositiveCppCache loaded = case loaded of
     Left err | isDoesNotExistError err -> Just Map.empty
     Right bytes | BS.length bytes <= cppCacheLimit -> do
       (version : checksum : rows) <- pure (BS8.lines bytes)
@@ -740,10 +754,15 @@ positiveCppCacheVersion :: BS.ByteString
 positiveCppCacheVersion = BS8.pack "ghc-worker-positive-cpp-v3"
 
 -- | Merge current certified rows into the latest valid store and replace it.
-writePositiveCppCache :: FilePath -> Map.Map BS.ByteString [FilePath] -> IO ()
-writePositiveCppCache path entries = do
+writePositiveCppCache :: FilePath -> PositiveCppSnapshot -> PositiveCppEntries -> IO ()
+writePositiveCppCache path snapshot entries = do
   _ <- tryIOError $ withExclusiveFlock (path ++ ".lock") do
-    existing <- readPositiveCppCache path
+    latest <- readPositiveCppBytes path
+    -- A rename by another daemon must be merged. Only byte identity
+    -- justifies reusing the snapshot's validated entries.
+    let existing = case latest of
+          Right bytes | positiveBytes snapshot == Just bytes -> Just (positiveEntries snapshot)
+          _ -> decodePositiveCppCache latest
     forM_ existing \previous -> do
       unless (entries `Map.isSubmapOf` previous) do
         let candidates = Map.toAscList entries ++ Map.toAscList (Map.difference previous entries)
