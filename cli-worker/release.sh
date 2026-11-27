@@ -113,6 +113,24 @@ HS
       cmp stock-edited-dependencies deps
       cp deps "$release/smoke-edited-dependencies"
       cat first.trace warm.trace edit.trace > "$release/smoke-trace"
+
+      # GHC records a LINE target only while the named file exists.
+      printf 'module Smoke where\n{-# LINE 42 "generated.inc" #-}\nx = True\n' > Smoke.hs
+      scan_flags+=(-include-cpp-deps)
+      worker_scan missing.trace
+      cp deps missing-dependencies
+      touch generated.inc
+      "$real_ghc" "${scan_flags[@]}" >&2
+      grep -Fq 'generated.inc' deps
+      mv deps stock-present-dependencies
+      worker_scan present.trace
+      check_trace partial present.trace
+      cmp stock-present-dependencies deps
+      rm generated.inc
+      worker_scan removed.trace
+      check_trace partial removed.trace
+      cmp missing-dependencies deps
+
     fi
 
     # Check a home instance in a second one-shot request.

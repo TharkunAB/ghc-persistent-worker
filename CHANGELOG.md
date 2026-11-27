@@ -2,6 +2,10 @@
 
 ## 2026-11-27
 
+- Track whether files named by source line markers exist. Creating or removing
+  such a file refreshes its dependency rows even if the Haskell source and
+  its CPP includes have not changed.
+
 - Cache Hadrian dependency scans that pass `+RTS -O64M -RTS`. Start a
   separate daemon with that RTS setting. Previously these scans ran through
   stock GHC on every source edit.
