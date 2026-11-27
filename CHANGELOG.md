@@ -2,6 +2,14 @@
 
 ## 2026-11-27
 
+- Activate the cross-`TMPDIR` worker `8a03b68` for shared Stage0
+  GHC 10.1.20261127 (`cafe7121a8e6`). The packaged worker took 3.886 s
+  versus 5.373 s for `ad8a24f` across four alternating fresh-daemon
+  pairs in different directories. Stock GHC took 10.144 s and
+  12.847 s in two controls. A single same-directory control took
+  4.756 s versus 4.626 s for the previous worker. Outputs and
+  diagnostics matched. The feature uses the opt-in version-2 store.
+
 - Reuse CPP dependency records when the same command restarts with a
   different `TMPDIR` or a different-width process ID. Hash the bytes
   around the verified macro-header marker and keep the current ordinary
