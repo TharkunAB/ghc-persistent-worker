@@ -2,6 +2,15 @@
 
 ## 2026-11-27
 
+- Reuse CPP dependency records when the same command restarts with a
+  different `TMPDIR` or a different-width process ID. Hash the bytes
+  around the verified macro-header marker and keep the current ordinary
+  marker selection and existence checks in the key. The new format uses
+  a separate disk file. In four pairs on the exact 943-module command,
+  cross-directory restarts took 3.943 s versus 5.371 s on the released
+  worker. Both matched stock. The private build passed warning, CPP error,
+  escaped-path, and temporary-prefix filtering controls.
+
 - Activate `ad8a24f` for shared Stage0 GHC 10.1.20261127
   (`cafe7121a8e6`). With the optional CPP cache populated, the
   943-module fresh-daemon scan took 4.067 s versus 5.548 s with

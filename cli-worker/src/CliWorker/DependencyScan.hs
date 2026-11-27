@@ -55,6 +55,7 @@ import GHC.Driver.Phases qualified as Phases
 import GHC.Driver.Pipeline.Execute (phaseOutputFilenameNew, runCppPhaseWithMacroHeader, runPhase)
 import GHC.Driver.Pipeline.Phases (PhaseHook (..), TPhase (..))
 import GHC.Types.SourceFile qualified as Src
+import GHC.Utils.Fingerprint (fingerprintFingerprints)
 #endif
 import GHC.Driver.Monad (Session (Session), reflectGhc)
 import GHC.Driver.Plugins (Plugins (..))
@@ -703,7 +704,7 @@ openPositiveCppCache abiHash root libdir args directory = case directory of
       case identity of
         Nothing -> pure Nothing
         Just known -> do
-          let file = path </> "positive-cpp-v1.cache"
+          let file = path </> "positive-cpp-v2.cache"
           entries <- readPositiveCppCache file
           pure $ (file, fingerprintString (show (known, root, libdir, args)),) <$> entries
 
@@ -720,7 +721,7 @@ readPositiveCppCache path = do
     Right bytes | BS.length bytes <= cppCacheLimit -> do
       (version : checksum : rows) <- pure (BS8.lines bytes)
       let payload = BS8.unlines rows
-      guard (version == BS8.pack "ghc-worker-positive-cpp-v1")
+      guard (version == BS8.pack "ghc-worker-positive-cpp-v2")
       guard (checksum == cppCacheChecksum payload)
       records <- readMaybe (BS8.unpack payload) :: Maybe [(String, [FilePath])]
       guard (all (\(key, paths) -> length key == 32 && all isHexDigit key
@@ -733,7 +734,7 @@ readPositiveCppCache path = do
 writePositiveCppCache :: FilePath -> Map.Map BS.ByteString [FilePath] -> IO ()
 writePositiveCppCache path entries = do
   let payload = BS8.pack (show [(BS8.unpack key, paths) | (key, paths) <- Map.toAscList entries] ++ "\n")
-      bytes = BS8.unlines [BS8.pack "ghc-worker-positive-cpp-v1", cppCacheChecksum payload] <> payload
+      bytes = BS8.unlines [BS8.pack "ghc-worker-positive-cpp-v2", cppCacheChecksum payload] <> payload
   existing <- readPositiveCppCache path
   when (BS.length bytes <= cppCacheLimit && maybe False (const True) existing) do
     _ <- tryIOError $
@@ -758,8 +759,7 @@ positiveCppKey context salt summary owner paths = do
   guard (isAbsolute effectiveTmp && withinTmp owner && withinTmp (GHC.ms_hspp_file summary))
   StringBuffer{buf, cur, len} <- GHC.ms_hspp_buf summary
   body <- abstractMacroHeader owner (fromForeignPtr buf cur (len - cur))
-  parserReceiptKey context (fingerprintString (show (salt, effectiveTmp, Map.toList paths))) summary
-    (fingerprintByteString body)
+  parserReceiptKey context (fingerprintString (show (salt, Map.toList paths))) summary body
 
 -- | Use only filenames that the private store can encode without ambiguity.
 plainPositivePath :: FilePath -> Bool
@@ -773,9 +773,25 @@ validPositivePaths markers paths =
     && all plainPositivePath paths
     && all (\name -> Map.lookup name markers == Just True) normalized
 
--- | Replace only the bytes of a proven GHC-owned macro marker in the key.
--- The original buffer and all its locations still go to the real parser.
-abstractMacroHeader :: FilePath -> BS.ByteString -> Maybe BS.ByteString
+{- Note [Temporary CPP owner markers]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC records the actual package macro header used by this CPP invocation.
+The header marker is in a token-free prelude, and the fixed marker after
+the blank header body resets the source location before any Haskell
+tokens. Changing the width of this filename shifts the buffer positions
+after the prelude by a constant. We save neither syntax nor positions.
+Only parses that emitted no diagnostics can supply a receipt.
+
+Hash the exact bytes on each side of the proven owner marker separately.
+Do not ignore any other CPP output. GHC omits extra files by the current
+temporary directory prefix. The key includes the current path selection
+and existence checks, so changing which ordinary headers GHC can report
+causes a miss. The parser always receives the original buffer.
+-}
+
+-- | Hash the bytes before and after a proven GHC-owned macro marker.
+-- See Note [Temporary CPP owner markers].
+abstractMacroHeader :: FilePath -> BS.ByteString -> Maybe Fingerprint
 abstractMacroHeader owner bytes = do
   guard (isAbsolute owner && all (\c -> c > ' ' && c <= '~' && c /= '"' && c /= '\\') owner)
   let path = BS8.pack owner
@@ -800,7 +816,7 @@ abstractMacroHeader owner bytes = do
   guard (case BS8.words close of
     [_, _, filename, flag] -> filename == BS8.pack "\"<command-line>\"" && flag == BS8.pack "2"
     _ -> False)
-  pure (prefix <> BS8.pack "# 1 \"" <> BS.replicate (BS.length path) 120 <> BS8.pack "\" 1\n" <> after)
+  pure (fingerprintFingerprints [fingerprintByteString prefix, fingerprintByteString after])
 #endif
 
 -- | Key an ordinary buffer already checked for markers by collectMarkerPaths.
