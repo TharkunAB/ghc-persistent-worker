@@ -41,6 +41,7 @@ fi
 DAEMON_GHC=$REAL_GHC
 DAEMON_MODE=dynamic
 DAEMON_FLAGS=(-dynamic -package ghc)
+SHIM_FLAGS=()
 
 # The Stage0 executable uses the bootstrap RTS. Its libdir provides the
 # package database with the API archive compiled by the bootstrap compiler.
@@ -51,6 +52,7 @@ if [[ -n ${GHC_WORKER_STAGE0_BOOTSTRAP:-} ]]; then
   fi
   DAEMON_GHC=$(realpath "$GHC_WORKER_STAGE0_BOOTSTRAP")
   DAEMON_MODE=stage0-static
+  SHIM_FLAGS=(-DGHC_WORKER_STAGE0_STATIC)
   PACKAGE_DB=$(realpath "$TOPDIR/package.conf.d")
   BOOT_PKG="$(dirname "$DAEMON_GHC")/ghc-pkg"
   "$REAL_GHC" +RTS --info -RTS > "$BUILD_TMP/target-rts-info"
@@ -109,6 +111,7 @@ echo "[build.sh] Building ghc-shim with $REAL_GHC ($GHC_NUM_VER)"
   --make \
   -O2 \
   -rtsopts=ignoreAll \
+  "${SHIM_FLAGS[@]}" \
   "${COMMON_GHC_FLAGS[@]}" \
   -package base \
   -package bytestring \

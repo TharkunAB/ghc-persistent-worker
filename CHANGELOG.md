@@ -2,6 +2,13 @@
 
 ## 2026-11-27
 
+- Reuse the Stage0 check-only daemon when Hadrian recaches a global
+  package database that the compile command disables. In two replays of
+  302 GHC commands, the old worker started an extra daemon after each
+  recache. The new worker reused its daemon both times. The timings went
+  in opposite directions. Recaching the active in-place database still
+  selected a new daemon.
+
 - Measure the opt-in decoded-interface cache on a linked GHC 10.1.20261127
   self-build at `-O2`. With the same stage-matched worker, the forward edit
   to `GHC.Utils.Misc` took 49.35 s with the cache off and 43.25 s with it on.

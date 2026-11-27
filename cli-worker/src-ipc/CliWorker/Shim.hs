@@ -137,7 +137,8 @@ a 128-bit MD5 'Fingerprint' over:
 4. Way bitmask and ordered package database operations.
 5. The selected versioned user root, canonical explicit database paths in
    command-line order, and possible user database paths. The key includes
-   directory and package.cache stamps.
+   directory and package.cache stamps. When a Stage0-static check disables
+   the implicit global DB, the key still includes any explicit path to it.
 6. The raw optional XDG_DATA_HOME value. The daemon inherits this variable
    and uses it for every request, including Template Haskell.
 
@@ -172,6 +173,14 @@ supportsGhc10Modes :: Bool
 supportsGhc10Modes = True
 #else
 supportsGhc10Modes = False
+#endif
+
+-- | The paired daemon links against the producing Stage0 API archive.
+stage0StaticBuild :: Bool
+#if defined(GHC_WORKER_STAGE0_STATIC)
+stage0StaticBuild = True
+#else
+stage0StaticBuild = False
 #endif
 
 -- | Compilation modes handled by the worker.
@@ -238,6 +247,16 @@ runShim = do
       selectedEnv = case packageEnvironment of
         Just selected -> Just selected
         Nothing -> lookup "GHC_ENVIRONMENT" fullEnv
+  daemonBin <- resolveDaemonBin selfExe
+  let inactiveGlobal =
+        stage0StaticBuild
+          && checkOnly
+          && daemonBin == (takeDirectory selfExe </> "ghc-worker-daemon")
+          && lookup "GHC_WORKER_DAEMON" fullEnv == Nothing
+          && not userDb
+          && selectedEnv == Just "-"
+          && "-no-global-package-db" `elem` dbOps
+          && "-global-package-db" `notElem` dbOps
   (userRoot, watchedDbs) <-
     if isScan
       then pure (Nothing, [])
@@ -257,9 +276,11 @@ runShim = do
             (customTool || topDirFlag /= Nothing)
             (lookup "GHC_PACKAGE_PATH" fullEnv /= Nothing)
         (root, userDbs) <- maybe (execRealGhc realGhc rawArgs) pure packagePath
-        pure (root, globalDb : userDbs)
+        -- Hadrian recaches the installed global DB after linking its library.
+        -- A Stage0 check with that DB disabled uses only its explicit DBs.
+        -- Those still contribute to the key, even when a path names globalDb.
+        pure (root, [globalDb | not inactiveGlobal] ++ userDbs)
 
-  daemonBin <- resolveDaemonBin selfExe
   daemonCanon <- canonicalizeOrKeep daemonBin
   configuredTopDir <- resolveConfiguredTopDir selfExe topDirFlag
   mbConfiguredTopDir <- traverse canonicalizeOrKeep configuredTopDir
