@@ -2,6 +2,11 @@
 
 ## 2026-11-27
 
+- Retain the two most recent dependency scan configurations in each daemon.
+  Alternating between two packages can now reuse both scans.
+- Compare file metadata directly during dependency validation. Reuse the
+  post-scan snapshot when the source and header sets are unchanged.
+
 - Cache GHC 10.1 Makefile dependency scans in the CLI worker. Compatible
   requests reuse module summaries and dependency rows in memory. Source and
   CPP header edits regenerate the affected rows. GHC handles requests whose

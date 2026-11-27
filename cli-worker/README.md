@@ -25,8 +25,8 @@ You can build it directly against an unreleased Stage 1 GHC tree without Hackage
 ## Incremental dependency scans
 
 On the supported GHC 10.1 API, repeat the same `ghc -M` command from the same
-working directory. The daemon keeps the latest scan's module graph and Makefile
-rows in memory. It checks source files, CPP includes, include search paths and
+working directory. The daemon keeps module graphs and Makefile rows for its two most recent
+scan configurations in memory. It checks source files, CPP includes, include search paths and
 package configuration before it reuses rows. The first scan after a daemon
 restart populates the cache again. Other GHC versions use their ordinary
 dependency scanner.
