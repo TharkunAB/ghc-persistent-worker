@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE GADTs #-}
 
--- | Persistent GHC session state and single-module @-c@ compilation driver.
+-- | Persistent GHC session state and compilation driver.
 module CliWorker.Compiler (
   WorkerState,
   newWorkerState,
@@ -84,15 +84,28 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Internal (fromForeignPtr)
 import Data.Char (isSpace, toLower)
+import Control.Monad.IO.Class (liftIO)
+import GHC qualified
+import GHC.Driver.DynFlags (ExecutableLinkMode (Dynamic))
+import GHC.Driver.Flags (DumpFlag (Opt_D_no_debug_output))
+import GHC.Driver.Make (depanalE, load', noIfaceCache)
+import GHC.Driver.Messager (batchMsg)
+import GHC.Driver.Monad (modifySession)
 import GHC.Data.EnumSet qualified as EnumSet
 import GHC.Data.StringBuffer (StringBuffer (..), lexemeToString)
 import GHC.Driver.Hooks (runPhaseHook)
 import GHC.Driver.Pipeline.Execute (runPhase)
 import GHC.Driver.Pipeline.Phases (PhaseHook (..), TPhase (..))
-import GHC.Driver.Session (pgm_P, xopt)
+import GHC.Driver.Session (outputFile, pgm_P, xopt)
 import GHC.LanguageExtensions qualified as LangExt
 import GHC.Unit.Module.ModSummary (ModSummary (ms_hspp_buf))
+import GHC.Unit.Module.Graph (mgModSummaries)
 import GHC.Unit.Module.Status (HscRecompStatus (..))
+import GHC.Types.Error (isEmptyMessages, mkUnknownDiagnostic)
+import GHC.Types.SourceError (initSourceErrorContext, throwErrors)
+import GHC.Utils.Misc (looksLikeModuleName)
+import System.Directory (doesDirectoryExist, doesFileExist)
+import System.FilePath (takeDirectory, (<.>))
 #endif
 import GHC.Platform.Constants (PlatformConstants)
 import GHC.Runtime.Interpreter.Types (Interp)
@@ -507,12 +520,12 @@ isolated pipe 'Handle's ('outH' and 'errH', each protected by GHC's own 'Handle'
 lock), so 'makeThreadSafe' is both unnecessary and unsound for console dumps.
 -}
 
--- | Execute one @ghc -c@ request against the persistent 'WorkerState'.
+-- | Execute one compiler request against the persistent 'WorkerState'.
 compileSingleModule :: WorkerState -> CompileRequest -> IO CompileResponse
 compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
   let ctx = ProcessContext {pcCwd = reqCwd, pcEnv = reqEnv}
       isScan = take 1 reqArgs == ["-M"]
-      wantExcl = isScan || needsExclusiveGate reqArgs
+      wantExcl = isScan || take 1 reqArgs == ["--make"] || needsExclusiveGate reqArgs
   withCohortGate ws ctx isScan wantExcl do
     (exitCode, respStdout, respStderr) <- withCaptureHandles \outH errH -> do
       rawLogger <- initLogger
@@ -557,10 +570,15 @@ checkFlags :: DynFlags -> Bool
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
 checkFlags flags = safeCompileFlags flags && not (xopt LangExt.Cpp flags)
 
+-- | Check flags common to guarded compilation modes.
 safeCompileFlags :: DynFlags -> Bool
 safeCompileFlags flags =
+  ordinaryCompileFlags flags && null (EnumSet.toList (dumpFlags flags))
+
+-- | Exclude compile-time code and keep normal output lifetime.
+ordinaryCompileFlags :: DynFlags -> Bool
+ordinaryCompileFlags flags =
   verbosity flags <= 1
-    && null (EnumSet.toList (dumpFlags flags))
     && null (pluginModNames flags)
     && null (externalPluginSpecs flags)
     && not (gopt Opt_Pp flags)
@@ -586,6 +604,31 @@ residentFlags baseline flags =
 residentFlags _ _ = False
 #endif
 
+-- | Select the checks for one-shot or compilation-manager requests.
+data GuardedMode = CheckCompile | ResidentCompile | MakeCompile
+  deriving stock (Eq)
+
+-- | Check the effective flags before admitting a guarded request.
+guardedFlags :: GuardedMode -> DynFlags -> DynFlags -> Bool
+guardedFlags CheckCompile _ = checkFlags
+guardedFlags ResidentCompile baseline = residentFlags baseline
+guardedFlags MakeCompile _ = makeFlags
+
+-- | Admit quiet single-unit native or no-code compilation.
+makeFlags :: DynFlags -> Bool
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+makeFlags flags =
+  ordinaryCompileFlags flags
+    && verbosity flags == 0
+    && all (== Opt_D_no_debug_output) (EnumSet.toList (dumpFlags flags))
+    && not (xopt LangExt.Cpp flags || xopt LangExt.QuasiQuotes flags)
+    && not (gopt Opt_ByteCode flags || gopt Opt_ByteCodeAndObjectCode flags)
+    && ghcMode flags == CompManager
+    && ghcLink flags `elem` [NoLink, LinkExecutable Dynamic]
+#else
+makeFlags _ = False
+#endif
+
 {- Note [Resident code generation]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 The opt-in mode uses the stock one-shot pipeline on GHC 10.1. Keep
@@ -600,14 +643,13 @@ Once compilation starts, return its own diagnostics and exit status.
 -}
 
 -- | Guard the stock phases that can run tools or reach the typechecker.
-guardedCompileEnv :: Bool -> DynFlags -> HscEnv -> HscEnv
+guardedCompileEnv :: GuardedMode -> DynFlags -> HscEnv -> HscEnv
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
-guardedCompileEnv checkOnly baseline env =
+guardedCompileEnv mode baseline env =
   env {hsc_hooks = (hsc_hooks env) {runPhaseHook = Just (PhaseHook guardedPhase)}}
   where
-    require flags =
-      unless (if checkOnly then checkFlags flags else residentFlags baseline flags) $
-        throwIO CheckRetry
+    checkOnly = mode == CheckCompile
+    require flags = unless (guardedFlags mode baseline flags) (throwIO CheckRetry)
 
     guardedPhase :: TPhase a -> IO a
     guardedPhase phase = case phase of
@@ -651,22 +693,82 @@ guardedCompileEnv _ _ = id
 #endif
 
 -- | Configure a guarded request in its working directory and environment.
-type GuardedEnv = Bool -> FilePath -> [(String, String)] -> HscEnv -> HscEnv
+type GuardedEnv = GuardedMode -> FilePath -> [(String, String)] -> HscEnv -> HscEnv
 
 -- | Share the stock-decoded interface cache across guarded requests.
 newGuardedEnv :: HscEnv -> IO GuardedEnv
 #ifdef GHC_WORKER_IFACE_CACHE
 newGuardedEnv baseEnv = do
   cache <- newInterfaceCache (hsc_NC baseEnv)
-  pure $ \checkOnly cwd envPairs env ->
-    let guarded = guardedCompileEnv checkOnly (hsc_dflags baseEnv) env
+  pure $ \mode cwd envPairs env ->
+    let guarded = guardedCompileEnv mode (hsc_dflags baseEnv) env
      in if lookup "GHC_WORKER_CHECK_IFACE_CACHE" envPairs == Just "1"
           then guarded
             { hsc_hooks = (hsc_hooks guarded) {readIfaceHook = Just (reuseInterface cache cwd)}
             }
           else guarded
 #else
-newGuardedEnv baseEnv = pure $ \checkOnly _ _ -> guardedCompileEnv checkOnly (hsc_dflags baseEnv)
+newGuardedEnv baseEnv = pure $ \mode _ _ -> guardedCompileEnv mode (hsc_dflags baseEnv)
+#endif
+
+{- Note [Admission before make code generation]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Downsweep discovers every home module, including boot files. Its phase
+hook rejects unsafe options before running a preprocessor. Check the
+preprocessed buffers for annotations before loading the graph, since
+loading can write objects for earlier modules before reaching a later
+one. Reuse the admitted graph with the stock make pipeline. The
+diagnostic order matches loadWithCache for a single home unit.
+
+Use quiet mode because the IPC response carries standard output and
+standard error separately. This preserves the testsuite's merged
+transcript without moving progress lines ahead of diagnostics.
+-}
+
+-- | Validate the make command before the stock dependency analysis.
+makeTargetsSupported :: DynFlags -> [(FilePath, Maybe phase)] -> IO Bool
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+makeTargetsSupported flags targets = do
+  outputDirExists <- maybe (pure True) (doesDirectoryExist . takeDirectory) (outputFile flags)
+  supported <- and <$> mapM ordinaryTarget targets
+  pure $ outputDirExists && not (isJust (outputHi flags) || isJust (dynOutputHi flags))
+    && not (null targets) && supported
+  where
+    ordinaryTarget (path, Nothing)
+      | takeExtension path == ".hs" || looksLikeModuleName path = pure True
+      | null (takeExtension path) = doesFileExist (path <.> "hs")
+    ordinaryTarget _ = pure False
+#else
+makeTargetsSupported _ _ = pure False
+#endif
+
+-- | Set the default link mode used by the GHC 10.1 make driver.
+makeLink :: GhcLink
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+makeLink = LinkExecutable Dynamic
+#else
+makeLink = NoLink
+#endif
+
+-- | Run the stock single-unit make pipeline on a fresh session.
+runMake :: HscEnv -> [FilePath] -> IO Int32
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+runMake env paths = do
+  session <- Session <$> newIORef env
+  flip unGhc session do
+    targets <- mapM (\path -> GHC.guessTarget path Nothing Nothing) paths
+    GHC.setTargets targets
+    (errors, graph) <- depanalE [] False
+    when (any (maybe True hasAnnotationPragma . ms_hspp_buf) (mgModSummaries graph)) $
+      liftIO (throwIO CheckRetry)
+    modifySession $ \active -> active {hsc_hooks = (hsc_hooks active) {runPhaseHook = Nothing}}
+    result <- load' noIfaceCache GHC.LoadAllTargets mkUnknownDiagnostic (Just batchMsg) graph
+    flags <- GHC.getSessionDynFlags
+    unless (isEmptyMessages errors) $
+      throwErrors (initSourceErrorContext flags) (GhcDriverMessage <$> errors)
+    pure $ if GHC.failed result then 1 else 0
+#else
+runMake _ _ = throwIO CheckRetry
 #endif
 
 runCompile ::
@@ -680,18 +782,26 @@ runCompile ::
   TmpFs ->
   IO Int32
 runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
-  let checkOnly = lookup "GHC_WORKER_CHECK_ONLY" envPairs == Just "1"
+  let makeMode = take 1 argv == ["--make"]
+      checkOnly = not makeMode && lookup "GHC_WORKER_CHECK_ONLY" envPairs == Just "1"
       resident = not checkOnly && lookup "GHC_WORKER_RESIDENT_COMPILE" envPairs == Just "1"
+      guarded
+        | makeMode = Just MakeCompile
+        | checkOnly = Just CheckCompile
+        | resident = Just ResidentCompile
+        | otherwise = Nothing
       baseEnv = ws.wsBaseEnv
       dflags0 =
         (hsc_dflags baseEnv)
-          { ghcMode = OneShot
-          , ghcLink = NoLink
+          { ghcMode = if makeMode then CompManager else OneShot
+          , ghcLink = if makeMode then makeLink else NoLink
           , verbosity = 1
           }
       logger1 = setLogFlags logger0 (initLogFlags dflags0)
       -- Translate the driver mode flag '-c' into '-no-link', matching GHC's parseModeFlags.
-      dynArgv = [if a == "-c" then "-no-link" else a | a <- argv]
+      dynArgv
+        | makeMode = drop 1 argv
+        | otherwise = [if a == "-c" then "-no-link" else a | a <- argv]
       locatedArgs = map (mkGeneralLocated "on the commandline") dynArgv
 
   let cleanup dflags logger =
@@ -712,18 +822,20 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
 
         let (dflags2, srcs, objs) = parseTargetFiles dflags1 (map unLoc fileishArgs)
         unless (null objs) do
-          throwIO (UsageError ("unrecognised object input in -c worker: " ++ unwords objs))
-        unless (length srcs == 1) do
+          if makeMode
+            then throwIO CheckRetry
+            else throwIO (UsageError ("unrecognised object input in -c worker: " ++ unwords objs))
+        unless (makeMode || length srcs == 1) do
           throwIO (UsageError "expected one input file in -c worker")
 
-        when (checkOnly || resident) do
-          let ordinarySource = case srcs of
-                [(path, Nothing)] -> takeExtension path == ".hs"
+        forM_ guarded $ \mode -> do
+          supportedTargets <-
+            if makeMode
+              then makeTargetsSupported dflags2 srcs
+              else pure $ case srcs of
+                [(path, Nothing)] -> takeExtension path == ".hs" && isNoLink (ghcLink dflags2)
                 _ -> False
-              supported = if checkOnly
-                then checkFlags dflags2
-                else residentFlags (hsc_dflags baseEnv) dflags2
-          unless (ordinarySource && supported && isNoLink (ghcLink dflags2)) $
+          unless (supportedTargets && guardedFlags mode (hsc_dflags baseEnv) dflags2) $
             throwIO CheckRetry
 
         (unitState, homeUnit, dflags4) <- ensureCachedUnit ws logger2 cwd envPairs dflags2
@@ -750,12 +862,11 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
                   , hsc_tmpfs = tmpfs
                   }
 
-        reqHscEnv0 <- case mbCachedInterp of
-          _
-            | checkOnly || resident ->
-                pure (ws.wsGuardedEnv checkOnly cwd envPairs (seedEnv {hsc_interp = Nothing}))
-          Just _ -> pure seedEnv
-          Nothing -> do
+        reqHscEnv0 <- case (guarded, mbCachedInterp) of
+          (Just mode, _) ->
+            pure (ws.wsGuardedEnv mode cwd envPairs (seedEnv {hsc_interp = Nothing}))
+          (_, Just _) -> pure seedEnv
+          _ -> do
             sessRef <- newIORef seedEnv
             unGhc (setTopSessionDynFlags dflags4) (Session sessRef)
             envWithInterp <- readIORef sessRef
@@ -763,9 +874,12 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
               atomically $ modifyTVar' ws.wsInterp (<|> hsc_interp envWithInterp)
             pure envWithInterp
 
-        oneShot reqHscEnv0 NoStop srcs
-        dumpFinalFastStringStats (hsc_logger reqHscEnv0)
-        pure 0
+        if makeMode
+          then runMake reqHscEnv0 (map fst srcs)
+          else do
+            oneShot reqHscEnv0 NoStop srcs
+            dumpFinalFastStringStats (hsc_logger reqHscEnv0)
+            pure 0
       )
       `finally` cleanup dflags1 logger2
 
@@ -780,7 +894,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
       -- The shim discards the probe's captured diagnostics before the stock
       -- driver retries. On success it returns the diagnostics unchanged.
       | checkOnly -> pure retryWithRealGhc
-      | resident, Just CheckRetry <- fromException ex -> pure retryWithRealGhc
+      | resident || makeMode, Just CheckRetry <- fromException ex -> pure retryWithRealGhc
       | Just ExitSuccess <- fromException ex ->
           pure 0
       | Just (ExitFailure code) <- fromException ex ->

@@ -2,9 +2,8 @@
 
 -- | Drop-in @ghc@ CLI front-end for @ghc-worker-daemon@.
 --
--- @ghc-shim@ inspects command-line arguments (including @\@response@ files),
--- intercepts single-source Haskell @-c@ compilations, and forwards all other
--- invocations directly to @real_ghc@ via @execv@.
+-- @ghc-shim@ inspects command-line arguments (including @\@response@ files)
+-- and forwards supported requests to the daemon.
 module CliWorker.Shim (
   ClassifiedArgs (..),
   classifyGhcArgs,
@@ -40,7 +39,7 @@ import Control.Exception (
 import Control.Monad (filterM, when)
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
-import Data.Char (isSpace)
+import Data.Char (isAlphaNum, isSpace, isUpper)
 import Data.List (dropWhileEnd, isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -69,7 +68,7 @@ import System.Environment (
   lookupEnv,
  )
 import System.Exit (ExitCode (..), exitWith)
-import System.FilePath (isAbsolute, takeDirectory, (</>))
+import System.FilePath (isAbsolute, takeDirectory, takeExtension, (</>))
 import System.IO (
   IOMode (AppendMode, ReadMode),
   hClose,
@@ -98,6 +97,7 @@ import System.Process (
   proc,
   readProcess,
  )
+import Text.Read (readMaybe)
 
 {- Note [Why ghc-shim Uses -rtsopts=ignoreAll]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -158,6 +158,13 @@ data ClassifiedArgs
       , caWayMask :: !Word64
       , caPkgDbFlagsMask :: !Word64
       }
+  | InterceptMake
+      { caDaemonArgs :: ![String]
+      , caCliTopDir :: !(Maybe FilePath)
+      , caPkgDbs :: ![FilePath]
+      , caWayMask :: !Word64
+      , caPkgDbFlagsMask :: !Word64
+      }
   | InterceptDependencies
       { caDaemonArgs :: ![String]
       , caCliTopDir :: !(Maybe FilePath)
@@ -184,7 +191,7 @@ stage0StaticBuild = False
 #endif
 
 -- | Compilation modes handled by the worker.
-data WorkerMode = NoMode | SingleCompile | Dependencies
+data WorkerMode = NoMode | SingleCompile | MakeCompile | Dependencies
   deriving stock (Eq)
 
 -- | Accept the RTS settings supported for this worker mode.
@@ -218,6 +225,7 @@ runShim = do
 
   checkOnly <- (== Just "1") <$> lookupEnv "GHC_WORKER_CHECK_ONLY"
   resident <- (not checkOnly &&) . (== Just "1") <$> lookupEnv "GHC_WORKER_RESIDENT_COMPILE"
+  makeSlots <- fmap (>>= readMaybe @Int) (lookupEnv "GHC_WORKER_MAKE")
   expanded <- expandArgs rawArgs 0
   (classified, daemonRtsArgs) <- case expanded of
     Nothing -> execRealGhc realGhc rawArgs
@@ -225,6 +233,8 @@ runShim = do
       let mode = classifyGhcArgs args
       case mode of
         PassthroughToRealGhc -> execRealGhc realGhc rawArgs
+        InterceptMake {}
+          | not (maybe False (\n -> n >= 1 && n <= 16) makeSlots) -> execRealGhc realGhc rawArgs
         InterceptSingleCompile {} | not (checkOnly || resident) -> pure (mode, [])
         _ -> do
           rtsEnv <- lookupEnv "GHCRTS"
@@ -235,10 +245,14 @@ runShim = do
                   pure (mode, rtsArgs)
             _ -> execRealGhc realGhc rawArgs
 
-  (isScan, daemonArgs, topDirFlag, packageDbs, wayMask, dbMask) <- case classified of
+  (isScan, isMake, daemonArgs, topDirFlag, packageDbs, wayMask, dbMask) <- case classified of
     PassthroughToRealGhc -> execRealGhc realGhc rawArgs
-    InterceptSingleCompile {..} -> pure (False, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
-    InterceptDependencies {..} -> pure (True, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
+    InterceptSingleCompile {..} ->
+      pure (False, False, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
+    InterceptMake {..} ->
+      pure (False, True, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
+    InterceptDependencies {..} ->
+      pure (True, False, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
   depsOnly <- (== Just "1") <$> lookupEnv "GHC_WORKER_DEPS_ONLY"
   when (not isScan && (depsOnly || ((checkOnly || resident) && not supportsGhc10Modes))) $
     execRealGhc realGhc rawArgs
@@ -257,6 +271,7 @@ runShim = do
   daemonBin <- resolveDaemonBin selfExe
   let inactiveGlobal =
         stage0StaticBuild
+          && not isMake
           && checkOnly
           && daemonBin == (takeDirectory selfExe </> "ghc-worker-daemon")
           && lookup "GHC_WORKER_DAEMON" fullEnv == Nothing
@@ -305,12 +320,18 @@ runShim = do
       (packageDbs ++ watchedDbs)
   -- A scan daemon inherits its request environment. Keep its package lookup,
   -- preprocessor and working directory separate from concurrent -c jobs.
-  let sockKey
+  let Fingerprint laneHash _ = fingerprintString cwd
+      sockKey
         | isScan =
             show
               ( fingerprintString
                   (show (baseKey, cwd, sort (filter (scanEnvironmentKey . fst) fullEnv), packageDbs, daemonRtsArgs))
               )
+        | isMake, Just slots <- makeSlots =
+            -- Different test directories can compile at once in different daemons.
+            let lane = laneHash `rem` fromIntegral slots
+                inherited = sort (filter (compileInheritedEnvKey . fst) fullEnv)
+             in show (fingerprintString (show (baseKey, "make", lane, inherited, daemonRtsArgs)))
         | otherwise =
             show
               ( fingerprintString
@@ -360,7 +381,7 @@ runShim = do
   case eResp of
     Left ex
       | Just (SomeAsyncException _) <- fromException ex -> throwIO ex
-      | isStrict || (resident && not isScan) -> do
+      | isStrict || isMake || (resident && not isScan) -> do
           hPutStrLn stderr ("ghc-shim: daemon IPC error: " ++ displayException ex)
           exitWith (ExitFailure 2)
       | otherwise ->
@@ -373,7 +394,7 @@ runShim = do
             unlessBSNull respStderr (BS.hPut stderr)
           execRealGhc realGhc rawArgs
     Right CompileResponse {respExitCode}
-      | (checkOnly || resident) && not isScan && respExitCode == retryWithRealGhc ->
+      | (checkOnly || resident || isMake) && not isScan && respExitCode == retryWithRealGhc ->
           execRealGhc realGhc rawArgs
     Right CompileResponse {respExitCode, respStdout, respStderr} -> do
       unlessBSNull respStdout \bs -> BS.hPut stdout bs >> hFlush stdout
@@ -532,8 +553,7 @@ tokenizeResponseFile = skipSpaces
       | otherwise =
           readToken cs Nothing (c : cur)
 
--- | Classify expanded GHC arguments into either single-file @-c@ worker compilation
--- or direct passthrough to @real_ghc@.
+-- | Classify expanded GHC arguments and identify inputs to the daemon.
 classifyGhcArgs :: [String] -> ClassifiedArgs
 classifyGhcArgs =
   step False False NoMode Nothing 0 0 [] [] []
@@ -563,6 +583,12 @@ classifyGhcArgs =
               , caWayMask = wayMask
               , caPkgDbFlagsMask = dbMask
               }
+        | mode == MakeCompile
+        , "-v0" `elem` revDaemon
+        , not (any unsupportedCompiledPackageFlag revDaemon)
+        , not (null inputs)
+        , all isMakeTarget inputs ->
+            InterceptMake ("--make" : reverse revDaemon) mbTop (reverse revDbs) wayMask dbMask
         | mode == Dependencies
         , not (null inputs)
         , all isHaskellSource inputs ->
@@ -607,9 +633,11 @@ classifyGhcArgs =
               rest
         | arg == "-M" && mode == NoMode && supportsGhc10Modes ->
             step False noMoreRts Dependencies mbTop wayMask dbMask revDaemon revDbs inputs rest
+        | arg == "--make" && mode == NoMode && supportsGhc10Modes ->
+            step False noMoreRts MakeCompile mbTop wayMask dbMask revDaemon revDbs inputs rest
         | isForbiddenFlag arg ->
             PassthroughToRealGhc
-        | arg == "-c" && mode == Dependencies ->
+        | arg == "-c" && mode /= NoMode && mode /= SingleCompile ->
             PassthroughToRealGhc
         | arg == "-c" ->
             step
@@ -793,6 +821,16 @@ isHaskellSource path =
     || ".hs-boot" `isSuffixOf` path
     || ".lhs-boot" `isSuffixOf` path
 
+-- | Accept Haskell files, file stems, and module names in make mode.
+isMakeTarget :: String -> Bool
+isMakeTarget arg = ".hs" `isSuffixOf` arg || null (takeExtension arg) || moduleName arg
+  where
+    moduleName (c : cs) = isUpper c && component cs
+    moduleName [] = False
+    component [] = True
+    component ('.' : cs) = moduleName cs
+    component (c : cs) = (isAlphaNum c || c == '_' || c == '\'') && component cs
+
 isForbiddenFlag :: String -> Bool
 isForbiddenFlag arg =
   Set.member arg exactForbiddenFlags
@@ -963,6 +1001,7 @@ scanEnvironmentKey key =
                 , "GHC_WORKER_DEPS_ONLY"
                 , "GHC_WORKER_CHECK_ONLY"
                 , "GHC_WORKER_RESIDENT_COMPILE"
+                , "GHC_WORKER_MAKE"
                 ]
 
 -- | The loader and locale can consume these values before the daemon accepts

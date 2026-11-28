@@ -12,10 +12,9 @@ You can build it directly against an unreleased Stage 1 GHC tree without Hackage
 
 - `ghc-shim`: Single-threaded Haskell executable (`CliWorker.Shim`), linked without `package ghc`
   and compiled with `-O2 -rtsopts=ignoreAll` so `+RTS ... -RTS` and `GHCRTS` pass through
-  untouched. It expands `@response` files and intercepts supported `-M` dependency scans
-  and single-file Haskell `-c` compilations (`.hs`, `.lhs`, `.hs-boot`, `.lhs-boot`). Other
-  invocations, such as `--make`, `--interactive`, `--info`, C/Cmm/Asm inputs, and linking,
-  run the configured GHC directly.
+  untouched. It expands `@response` files and intercepts supported `-M` dependency scans,
+  single-file Haskell `-c` compilations, and opt-in `--make` requests. Interactive mode,
+  mixed-language inputs, and standalone linking run the configured GHC directly.
 - `ghc-worker-daemon`: Persistent GHC API server (`CliWorker.*`). It reuses the
   name and package database caches across requests. Each `-c` request runs
   GHC's one-shot pipeline with fresh interface state, finder cache, temporary
@@ -119,6 +118,23 @@ when the compiler provides the interface hook. The same bounds and
 byte validation apply as for recompilation checks. Check-only mode
 takes precedence when both modes are enabled. Use ordinary GHC for
 final builds.
+
+## Multimodule tests
+
+Set `GHC_WORKER_MAKE=1` to run supported explicit `--make` requests in
+the GHC 10.1 daemon. The mode supports quiet single-unit `-v0` builds
+with Haskell module names or source paths, including compile-and-link
+tests. Each request makes its own module graph and recompilation
+decisions. Requests that need CPP, a custom preprocessor, plugins,
+Template Haskell, annotations, or multiple home units use the
+configured GHC.
+
+For parallel tests, set `GHC_WORKER_MAKE` to the number of worker
+processes to use per compiler and package database configuration.
+Values from 1 through 16 enable the mode. Test directories select a
+worker by path. Tests assigned to the same worker run in sequence.
+An IPC error during compilation fails the request. Use ordinary GHC
+for final builds.
 
 ## Build
 
@@ -236,14 +252,16 @@ scans and does not measure native compilation or memory.
 - `GHC_WORKER_SOCKET_DIR`: Directory for worker sockets (default: `/tmp/ghc-cli-worker-<uid>`).
 - `GHC_WORKER_IDLE_TIMEOUT`: Idle shutdown timeout in seconds (default: `900`).
 - `GHC_WORKER_STRICT`: Set to `1` to fail instead of falling back to `real_ghc` on IPC errors.
-- `GHC_WORKER_DEPS_ONLY`: Set to `1` to send `-c` invocations directly to the
+- `GHC_WORKER_DEPS_ONLY`: Set to `1` to send compilation requests directly to the
   configured GHC. Supported `-M` scans use the worker by default in either mode.
 - `GHC_WORKER_CHECK_ONLY`: Set to `1` to use the daemon for recompilation
   checks on GHC 10.1. `GHC_WORKER_DEPS_ONLY=1` takes precedence.
 - `GHC_WORKER_RESIDENT_COMPILE`: Set to `1` to enable guarded resident
   code generation on GHC 10.1.
+- `GHC_WORKER_MAKE`: Set to 1 through 16 to enable resident `--make` and set
+  the size of its worker pool. `GHC_WORKER_DEPS_ONLY=1` takes precedence.
 - `GHC_WORKER_CHECK_IFACE_CACHE`: Set to `1` to reuse decoded interfaces
-  in check-only or resident mode when the compiler provides the interface hook.
+  in guarded compilation modes when the compiler provides the interface hook.
 - `GHC_WORKER_TRACE_DEPS`: Set to `1` to report the dependency scan decision.
   Trace lines start with `ghc-worker-deps:` and report `full`, `partial`, `hit`,
   or `bypass`.

@@ -2,6 +2,16 @@
 
 ## 2026-11-28
 
+- Add opt-in GHC 10.1 `--make` support for quiet single-unit Haskell
+  tests, including linking. Four serial batches of five test cases
+  took a median 0.568 s versus 0.806 s with ordinary GHC. Four batches
+  of 15 requests at four-way concurrency took 0.883 s with four
+  daemons versus 0.958 s with ordinary GHC and 1.396 s with one daemon.
+  The four daemons retained up to 987 MiB RSS in total. Pueue 7823
+  traced routing and verified stock output, diagnostics and fallback.
+  Pueue 7824 measured the exact private package. The feature is off
+  by default.
+
 - Add opt-in resident code generation for deterministic one-shot GHC 10.1
   compiles. Three Stage0 `-O2 -dynamic-too` Hadrian commands took 4.624 s
   versus 6.051 s with the check-only worker and 6.352 s with ordinary
