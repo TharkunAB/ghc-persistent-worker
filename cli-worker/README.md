@@ -103,6 +103,23 @@ For a GHC 10.1 snapshot that exports `MkDependOutput` from
 The direct build script detects both APIs independently. Dependency scans
 that request JSON or a stream run the ordinary compiler.
 
+## Resident code generation
+
+Set `GHC_WORKER_RESIDENT_COMPILE=1` on GHC 10.1 to let the daemon also
+produce object and interface files for eligible one-shot compiles. The
+request must compile one ordinary `.hs` file with
+`-fobject-determinism`. The daemon accepts stock CPP. Requests with
+Template Haskell, quasiquotes, annotations, plugins, or a custom
+Haskell preprocessor use the configured GHC for recompilation. An
+IPC error during a request fails the compile because it might
+already have written outputs.
+
+Set `GHC_WORKER_CHECK_IFACE_CACHE=1` to retain decoded interfaces
+when the compiler provides the interface hook. The same bounds and
+byte validation apply as for recompilation checks. Check-only mode
+takes precedence when both modes are enabled. Use ordinary GHC for
+final builds.
+
 ## Build
 
 Build both executables and a ready-to-use toolchain wrapper directory against any GHC binary:
@@ -223,8 +240,10 @@ scans and does not measure native compilation or memory.
   configured GHC. Supported `-M` scans use the worker by default in either mode.
 - `GHC_WORKER_CHECK_ONLY`: Set to `1` to use the daemon for recompilation
   checks on GHC 10.1. `GHC_WORKER_DEPS_ONLY=1` takes precedence.
+- `GHC_WORKER_RESIDENT_COMPILE`: Set to `1` to enable guarded resident
+  code generation on GHC 10.1.
 - `GHC_WORKER_CHECK_IFACE_CACHE`: Set to `1` to reuse decoded interfaces
-  during check-only requests when the worker was built with the interface hook.
+  in check-only or resident mode when the compiler provides the interface hook.
 - `GHC_WORKER_TRACE_DEPS`: Set to `1` to report the dependency scan decision.
   Trace lines start with `ghc-worker-deps:` and report `full`, `partial`, `hit`,
   or `bypass`.

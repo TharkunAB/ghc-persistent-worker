@@ -80,12 +80,18 @@ import GHC.Driver.Phases (StopPhase (NoStop))
 import GHC.Driver.Pipeline (oneShot)
 import GHC.Driver.Session (isNoLink, updatePlatformConstants, ways)
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BS8
+import Data.ByteString.Internal (fromForeignPtr)
+import Data.Char (isSpace, toLower)
 import GHC.Data.EnumSet qualified as EnumSet
+import GHC.Data.StringBuffer (StringBuffer (..), lexemeToString)
 import GHC.Driver.Hooks (runPhaseHook)
 import GHC.Driver.Pipeline.Execute (runPhase)
 import GHC.Driver.Pipeline.Phases (PhaseHook (..), TPhase (..))
-import GHC.Driver.Session (xopt)
+import GHC.Driver.Session (pgm_P, xopt)
 import GHC.LanguageExtensions qualified as LangExt
+import GHC.Unit.Module.ModSummary (ModSummary (ms_hspp_buf))
 import GHC.Unit.Module.Status (HscRecompStatus (..))
 #endif
 import GHC.Platform.Constants (PlatformConstants)
@@ -221,7 +227,7 @@ data WorkerState = WorkerState
   , wsInterp :: !(TVar (Maybe Interp))
   , wsInitialEnv :: !(Map String (Maybe String))
   , wsScanner :: !DependencyScanner
-  , wsCheckEnv :: !CheckEnv
+  , wsGuardedEnv :: !GuardedEnv
   , wsGate :: !CohortGate
   }
 
@@ -250,7 +256,7 @@ newWorkerState :: Maybe FilePath -> IO WorkerState
 newWorkerState mbTopDir = do
   wsBaseEnv <- initHscEnv mbTopDir
   wsScanner <- newDependencyScanner mbTopDir
-  wsCheckEnv <- newCheckEnv wsBaseEnv
+  wsGuardedEnv <- newGuardedEnv wsBaseEnv
   wsUnitLock <- newMVar emptyUnitDbCache
   wsUnitCache <- newTVarIO Map.empty
   wsInterp <- newTVarIO (hsc_interp wsBaseEnv)
@@ -270,7 +276,7 @@ newWorkerState mbTopDir = do
       , wsInterp
       , wsInitialEnv
       , wsScanner
-      , wsCheckEnv
+      , wsGuardedEnv
       , wsGate
       }
 
@@ -546,16 +552,18 @@ data CheckRetry = CheckRetry deriving stock (Show)
 
 instance Exception CheckRetry
 
--- | Check that a request can read its inputs without running user code or tools.
+-- | Check that a recompilation probe can read inputs without running tools.
 checkFlags :: DynFlags -> Bool
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
-checkFlags flags =
+checkFlags flags = safeCompileFlags flags && not (xopt LangExt.Cpp flags)
+
+safeCompileFlags :: DynFlags -> Bool
+safeCompileFlags flags =
   verbosity flags <= 1
     && null (EnumSet.toList (dumpFlags flags))
     && null (pluginModNames flags)
     && null (externalPluginSpecs flags)
     && not (gopt Opt_Pp flags)
-    && not (xopt LangExt.Cpp flags)
     && not (xopt LangExt.TemplateHaskell flags)
     && not (xopt LangExt.TemplateHaskellQuotes flags)
     && not (gopt Opt_ExternalInterpreter flags)
@@ -566,45 +574,99 @@ checkFlags flags =
 checkFlags _ = False
 #endif
 
--- | Let stock one-shot finish an up-to-date request. Retry any other request
--- with the command-line driver before typechecking or running external tools.
-checkCompileEnv :: HscEnv -> HscEnv
+-- | Admit deterministic one-shot requests with stock CPP and no interpreter.
+residentFlags :: DynFlags -> DynFlags -> Bool
 #if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
-checkCompileEnv env =
-  env {hsc_hooks = (hsc_hooks env) {runPhaseHook = Just (PhaseHook checkPhase)}}
-  where
-    checkPhase :: TPhase a -> IO a
-    checkPhase phase = case phase of
-      T_FileArgs {} -> do
-        result@(flags, _, _) <- runPhase phase
-        unless (checkFlags flags) (throwIO CheckRetry)
-        pure result
-      T_HscRecomp _ effectiveEnv _ _ -> do
-        unless (checkFlags (hsc_dflags effectiveEnv)) (throwIO CheckRetry)
-        result@(_, _, status) <- runPhase phase
-        case status of
-          HscUpToDate {} -> pure result
-          HscRecompNeeded {} -> throwIO CheckRetry
-      _ -> throwIO CheckRetry
+residentFlags baseline flags =
+  safeCompileFlags flags
+    && gopt Opt_ObjectDeterminism flags
+    && not (xopt LangExt.QuasiQuotes flags)
+    && pgm_P flags == pgm_P baseline
 #else
-checkCompileEnv = id
+residentFlags _ _ = False
 #endif
 
--- | Configure a check-only request in its working directory and environment.
-type CheckEnv = FilePath -> [(String, String)] -> HscEnv -> HscEnv
+{- Note [Resident code generation]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The opt-in mode uses the stock one-shot pipeline on GHC 10.1. Keep
+the finder, typechecked interface state and temporary files local to
+each request. Share only the existing cache of stock-decoded interfaces.
 
--- | Share the decoded interface cache across checks in this daemon.
-newCheckEnv :: HscEnv -> IO CheckEnv
-#ifdef GHC_WORKER_IFACE_CACHE
-newCheckEnv baseEnv = do
-  cache <- newInterfaceCache (hsc_NC baseEnv)
-  pure $ \cwd envPairs env ->
-    let checked = checkCompileEnv env
-     in if lookup "GHC_WORKER_CHECK_IFACE_CACHE" envPairs == Just "1"
-          then checked {hsc_hooks = (hsc_hooks checked) {readIfaceHook = Just (reuseInterface cache cwd)}}
-          else checked
+Check effective flags after source pragmas and again after stock CPP.
+An ANN pragma can run code without TemplateHaskell enabled, so check
+the actual Haskell input before the typechecker sees it. A failed
+admission can delegate before typechecking or writing build outputs.
+Once compilation starts, return its own diagnostics and exit status.
+-}
+
+-- | Guard the stock phases that can run tools or reach the typechecker.
+guardedCompileEnv :: Bool -> DynFlags -> HscEnv -> HscEnv
+#if MIN_VERSION_ghc(10,1,0) && !MIN_VERSION_ghc(10,2,0)
+guardedCompileEnv checkOnly baseline env =
+  env {hsc_hooks = (hsc_hooks env) {runPhaseHook = Just (PhaseHook guardedPhase)}}
+  where
+    require flags =
+      unless (if checkOnly then checkFlags flags else residentFlags baseline flags) $
+        throwIO CheckRetry
+
+    guardedPhase :: TPhase a -> IO a
+    guardedPhase phase = case phase of
+      T_FileArgs {} -> do
+        result@(flags, _, _) <- runPhase phase
+        require flags
+        pure result
+      T_Cpp _ active _ | not checkOnly -> do
+        require (hsc_dflags active)
+        runPhase phase
+      T_HscRecomp _ active _ _ -> do
+        require (hsc_dflags active)
+        result@(_, _, status) <- runPhase phase
+        case status of
+          HscRecompNeeded {} | checkOnly -> throwIO CheckRetry
+          _ -> pure result
+      T_Hsc _ summary | not checkOnly -> do
+        unless (maybe False (not . hasAnnotationPragma) (ms_hspp_buf summary)) $
+          throwIO CheckRetry
+        runPhase phase
+      T_Unlit {} -> throwIO CheckRetry
+      T_HsPp {} -> throwIO CheckRetry
+      _ | checkOnly -> throwIO CheckRetry
+        | otherwise -> runPhase phase
+
+-- | Recognize possible ANN pragmas in the input GHC will compile.
+hasAnnotationPragma :: StringBuffer -> Bool
+hasAnnotationPragma buffer@StringBuffer {buf, cur, len} =
+  go (fromForeignPtr buf cur (len - cur))
+  where
+    go bytes =
+      case BS.breakSubstring (BS8.pack "{-#") bytes of
+        (_, rest)
+          | BS.null rest -> False
+          | otherwise ->
+              let body = BS.drop 3 rest
+                  pragma = lexemeToString buffer {cur = len - BS.length body} (BS.length body)
+               in map toLower (take 3 (dropWhile isSpace pragma)) == "ann" || go body
 #else
-newCheckEnv _ = pure $ \_ _ -> checkCompileEnv
+guardedCompileEnv _ _ = id
+#endif
+
+-- | Configure a guarded request in its working directory and environment.
+type GuardedEnv = Bool -> FilePath -> [(String, String)] -> HscEnv -> HscEnv
+
+-- | Share the stock-decoded interface cache across guarded requests.
+newGuardedEnv :: HscEnv -> IO GuardedEnv
+#ifdef GHC_WORKER_IFACE_CACHE
+newGuardedEnv baseEnv = do
+  cache <- newInterfaceCache (hsc_NC baseEnv)
+  pure $ \checkOnly cwd envPairs env ->
+    let guarded = guardedCompileEnv checkOnly (hsc_dflags baseEnv) env
+     in if lookup "GHC_WORKER_CHECK_IFACE_CACHE" envPairs == Just "1"
+          then guarded
+            { hsc_hooks = (hsc_hooks guarded) {readIfaceHook = Just (reuseInterface cache cwd)}
+            }
+          else guarded
+#else
+newGuardedEnv baseEnv = pure $ \checkOnly _ _ -> guardedCompileEnv checkOnly (hsc_dflags baseEnv)
 #endif
 
 runCompile ::
@@ -619,6 +681,7 @@ runCompile ::
   IO Int32
 runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
   let checkOnly = lookup "GHC_WORKER_CHECK_ONLY" envPairs == Just "1"
+      resident = not checkOnly && lookup "GHC_WORKER_RESIDENT_COMPILE" envPairs == Just "1"
       baseEnv = ws.wsBaseEnv
       dflags0 =
         (hsc_dflags baseEnv)
@@ -653,11 +716,14 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         unless (length srcs == 1) do
           throwIO (UsageError "expected one input file in -c worker")
 
-        when checkOnly do
+        when (checkOnly || resident) do
           let ordinarySource = case srcs of
                 [(path, Nothing)] -> takeExtension path == ".hs"
                 _ -> False
-          unless (ordinarySource && checkFlags dflags2 && isNoLink (ghcLink dflags2)) $
+              supported = if checkOnly
+                then checkFlags dflags2
+                else residentFlags (hsc_dflags baseEnv) dflags2
+          unless (ordinarySource && supported && isNoLink (ghcLink dflags2)) $
             throwIO CheckRetry
 
         (unitState, homeUnit, dflags4) <- ensureCachedUnit ws logger2 cwd envPairs dflags2
@@ -686,8 +752,8 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
 
         reqHscEnv0 <- case mbCachedInterp of
           _
-            | checkOnly ->
-                pure (ws.wsCheckEnv cwd envPairs (seedEnv {hsc_interp = Nothing}))
+            | checkOnly || resident ->
+                pure (ws.wsGuardedEnv checkOnly cwd envPairs (seedEnv {hsc_interp = Nothing}))
           Just _ -> pure seedEnv
           Nothing -> do
             sessRef <- newIORef seedEnv
@@ -714,6 +780,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
       -- The shim discards the probe's captured diagnostics before the stock
       -- driver retries. On success it returns the diagnostics unchanged.
       | checkOnly -> pure retryWithRealGhc
+      | resident, Just CheckRetry <- fromException ex -> pure retryWithRealGhc
       | Just ExitSuccess <- fromException ex ->
           pure 0
       | Just (ExitFailure code) <- fromException ex ->

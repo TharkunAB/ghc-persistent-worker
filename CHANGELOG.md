@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-11-28
+
+- Add opt-in resident code generation for deterministic one-shot GHC 10.1
+  compiles. Three Stage0 `-O2 -dynamic-too` Hadrian commands took 4.624 s
+  versus 6.051 s with the check-only worker and 6.352 s with ordinary
+  GHC. These are medians over four matched batches. The decoded interface
+  cache took 4.771 s and increased retained daemon RSS from 707 to
+  782 MiB, so it stays opt-in. Static and dynamic artifacts matched
+  ordinary GHC byte for byte. Pueue 7719 measured the modes. Jobs 7722
+  and 7723 checked output parity, routing and fallback on the final
+  default. Hadrian keeps its check-only route.
+
 ## 2026-11-27
 
 - Activate `94c0f01` on shared Stage0 GHC 10.1.20261127

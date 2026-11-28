@@ -26,7 +26,7 @@ data Entry = Entry !Integer !Profile !Module !ByteString !ModIface
 newInterfaceCache :: NameCache -> IO InterfaceCache
 newInterfaceCache owner = InterfaceCache owner <$> newMVar (Cache 0 0 Map.empty)
 
-{- Note [Check-only interface cache]
+{- Note [Resident interface cache]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 GHC reads the file and checks the header before calling this hook. The
 ByteString contains the bytes used by the stock decode action. A cache

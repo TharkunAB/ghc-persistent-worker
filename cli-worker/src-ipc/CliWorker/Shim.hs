@@ -217,6 +217,7 @@ runShim = do
     exitWith (ExitFailure 2)
 
   checkOnly <- (== Just "1") <$> lookupEnv "GHC_WORKER_CHECK_ONLY"
+  resident <- (not checkOnly &&) . (== Just "1") <$> lookupEnv "GHC_WORKER_RESIDENT_COMPILE"
   expanded <- expandArgs rawArgs 0
   (classified, daemonRtsArgs) <- case expanded of
     Nothing -> execRealGhc realGhc rawArgs
@@ -224,7 +225,7 @@ runShim = do
       let mode = classifyGhcArgs args
       case mode of
         PassthroughToRealGhc -> execRealGhc realGhc rawArgs
-        InterceptSingleCompile {} | not checkOnly -> pure (mode, [])
+        InterceptSingleCompile {} | not (checkOnly || resident) -> pure (mode, [])
         _ -> do
           rtsEnv <- lookupEnv "GHCRTS"
           case workerRtsArgs mode rawArgs of
@@ -239,7 +240,7 @@ runShim = do
     InterceptSingleCompile {..} -> pure (False, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
     InterceptDependencies {..} -> pure (True, caDaemonArgs, caCliTopDir, caPkgDbs, caWayMask, caPkgDbFlagsMask)
   depsOnly <- (== Just "1") <$> lookupEnv "GHC_WORKER_DEPS_ONLY"
-  when (not isScan && (depsOnly || (checkOnly && not supportsGhc10Modes))) $
+  when (not isScan && (depsOnly || ((checkOnly || resident) && not supportsGhc10Modes))) $
     execRealGhc realGhc rawArgs
   eCwd <- tryIOError getCurrentDirectory
   cwd <- case eCwd of
@@ -313,7 +314,8 @@ runShim = do
         | otherwise =
             show
               ( fingerprintString
-                  (show (baseKey, sort (filter (compileInheritedEnvKey . fst) fullEnv), daemonRtsArgs))
+                  (show (baseKey, resident, sort (filter (compileInheritedEnvKey . fst) fullEnv),
+                         daemonRtsArgs))
               )
       sockPath = sockDir </> (sockKey ++ ".sock")
 
@@ -358,7 +360,7 @@ runShim = do
   case eResp of
     Left ex
       | Just (SomeAsyncException _) <- fromException ex -> throwIO ex
-      | isStrict -> do
+      | isStrict || (resident && not isScan) -> do
           hPutStrLn stderr ("ghc-shim: daemon IPC error: " ++ displayException ex)
           exitWith (ExitFailure 2)
       | otherwise ->
@@ -371,7 +373,7 @@ runShim = do
             unlessBSNull respStderr (BS.hPut stderr)
           execRealGhc realGhc rawArgs
     Right CompileResponse {respExitCode}
-      | checkOnly && not isScan && respExitCode == retryWithRealGhc ->
+      | (checkOnly || resident) && not isScan && respExitCode == retryWithRealGhc ->
           execRealGhc realGhc rawArgs
     Right CompileResponse {respExitCode, respStdout, respStderr} -> do
       unlessBSNull respStdout \bs -> BS.hPut stdout bs >> hFlush stdout
@@ -960,6 +962,7 @@ scanEnvironmentKey key =
                 , "GHC_WORKER_IDLE_TIMEOUT"
                 , "GHC_WORKER_DEPS_ONLY"
                 , "GHC_WORKER_CHECK_ONLY"
+                , "GHC_WORKER_RESIDENT_COMPILE"
                 ]
 
 -- | The loader and locale can consume these values before the daemon accepts
