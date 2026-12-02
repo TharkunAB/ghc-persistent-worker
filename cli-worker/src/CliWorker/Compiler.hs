@@ -60,6 +60,7 @@ import GHC (
   GhcLink (..),
   GhcMode (..),
   gopt,
+  initGhcMonad,
   noSrcSpan,
   parseDynamicFlags,
   parseTargetFiles,
@@ -74,7 +75,6 @@ import GHC.Driver.Env.KnotVars (emptyKnotVars)
 import GHC.Driver.Errors (printMessages, printOrThrowDiagnostics)
 import GHC.Driver.Errors.Types (GhcMessage (..))
 import GHC.Driver.Flags (DumpFlag (Opt_D_dump_faststrings, Opt_D_faststring_stats))
-import GHC.Driver.Main (initHscEnv)
 import GHC.Driver.Monad (Session (Session), unGhc)
 import GHC.Driver.Phases (StopPhase (NoStop))
 import GHC.Driver.Pipeline (oneShot)
@@ -111,7 +111,7 @@ import GHC.Platform.Constants (PlatformConstants)
 import GHC.Runtime.Interpreter.Types (Interp)
 import GHC.Settings.Config (cBooterVersion, cProjectVersion, cStage)
 import GHC.Types.Error (MessageClass (MCOutput))
-import GHC.Types.SourceError (SourceError, srcErrorMessages)
+import GHC.Types.SourceError (SourceError (..), SourceErrorContext (..))
 import GHC.Types.SrcLoc (mkGeneralLocated, unLoc)
 import GHC.Unit.Env (UnitEnv (ue_eps))
 import GHC.Unit.External (initExternalUnitCache)
@@ -264,10 +264,19 @@ trackedEnvKeys =
   , "NO_COLOR"
   ]
 
+-- | Initialize the base 'HscEnv' through 'initGhcMonad' so default GHC session
+-- hooks (including imported source-table certification) are installed without
+-- running 'withCleanupSession' or installing signal handlers.
+initBaseHscEnv :: Maybe FilePath -> IO HscEnv
+initBaseHscEnv mbTopDir = do
+  sessRef <- newIORef (error "CliWorker.Compiler.initBaseHscEnv: uninitialized session")
+  unGhc (initGhcMonad mbTopDir) (Session sessRef)
+  readIORef sessRef
+
 -- | Initialize a fresh persistent 'WorkerState' using @mbTopDir@ as GHC's @libdir@.
 newWorkerState :: Maybe FilePath -> IO WorkerState
 newWorkerState mbTopDir = do
-  wsBaseEnv <- initHscEnv mbTopDir
+  wsBaseEnv <- initBaseHscEnv mbTopDir
   wsScanner <- newDependencyScanner mbTopDir
   wsGuardedEnv <- newGuardedEnv wsBaseEnv
   wsUnitLock <- newMVar emptyUnitDbCache
@@ -862,17 +871,20 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
                   , hsc_tmpfs = tmpfs
                   }
 
-        reqHscEnv0 <- case (guarded, mbCachedInterp) of
-          (Just mode, _) ->
-            pure (ws.wsGuardedEnv mode cwd envPairs (seedEnv {hsc_interp = Nothing}))
+        envWithInterp <- case (guarded, mbCachedInterp) of
+          (Just CheckCompile, _) -> pure (seedEnv {hsc_interp = Nothing})
           (_, Just _) -> pure seedEnv
-          _ -> do
+          (_, Nothing) -> do
             sessRef <- newIORef seedEnv
             unGhc (setTopSessionDynFlags dflags4) (Session sessRef)
-            envWithInterp <- readIORef sessRef
-            when (isJust (hsc_interp envWithInterp)) do
-              atomically $ modifyTVar' ws.wsInterp (<|> hsc_interp envWithInterp)
-            pure envWithInterp
+            env' <- readIORef sessRef
+            when (isJust (hsc_interp env')) do
+              atomically $ modifyTVar' ws.wsInterp (<|> hsc_interp env')
+            pure env'
+
+        let reqHscEnv0 = case guarded of
+              Just mode -> ws.wsGuardedEnv mode cwd envPairs envWithInterp
+              Nothing -> envWithInterp
 
         if makeMode
           then runMake reqHscEnv0 (map fst srcs)
@@ -899,17 +911,15 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
           pure 0
       | Just (ExitFailure code) <- fromException ex ->
           pure (fromIntegral code)
-      | Just (se :: SourceError) <- fromException ex -> do
-          -- Re-parse flags best-effort so diagnostic formatting matches user flags.
+      | Just (SourceError (SEC diagOptsErr printCfgErr) msgs) <- fromException ex -> do
+          -- Re-parse CLI flags for logger logFlags while preserving the
+          -- per-file DiagOpts and print config carried by the SourceError
+          -- (including per-file OPTIONS_GHC pragmas), matching GHC.printException.
           (dflagsErr, _, _) <-
             parseDynamicFlags logger1 dflags0 locatedArgs
               `catchAny` const (pure (dflags0, [], mempty))
           let loggerErr = setLogFlags logger1 (initLogFlags dflagsErr)
-          printMessages
-            loggerErr
-            (initPrintConfig dflagsErr)
-            (initDiagOpts dflagsErr)
-            (srcErrorMessages se)
+          printMessages loggerErr printCfgErr diagOptsErr msgs
           pure 1
       | Just (ge :: GhcException) <- fromException ex -> do
           hPutStrLn errH ("ghc: " ++ showGhcEx ge)
