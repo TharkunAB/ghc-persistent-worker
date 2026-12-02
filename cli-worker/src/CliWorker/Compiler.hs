@@ -108,7 +108,6 @@ import System.Directory (doesDirectoryExist, doesFileExist)
 import System.FilePath (takeDirectory, (<.>))
 #endif
 import GHC.Platform.Constants (PlatformConstants)
-import GHC.Runtime.Interpreter.Types (Interp)
 import GHC.Settings.Config (cBooterVersion, cProjectVersion, cStage)
 import GHC.Types.Error (MessageClass (MCOutput))
 import GHC.Types.SourceError (SourceError (..), SourceErrorContext (..))
@@ -237,7 +236,6 @@ data WorkerState = WorkerState
   { wsBaseEnv :: !HscEnv
   , wsUnitLock :: !(MVar UnitDbCache)
   , wsUnitCache :: !(TVar (Map UnitCacheKey CachedUnit))
-  , wsInterp :: !(TVar (Maybe Interp))
   , wsInitialEnv :: !(Map String (Maybe String))
   , wsScanner :: !DependencyScanner
   , wsGuardedEnv :: !GuardedEnv
@@ -281,7 +279,6 @@ newWorkerState mbTopDir = do
   wsGuardedEnv <- newGuardedEnv wsBaseEnv
   wsUnitLock <- newMVar emptyUnitDbCache
   wsUnitCache <- newTVarIO Map.empty
-  wsInterp <- newTVarIO (hsc_interp wsBaseEnv)
   initialPairs <- mapM (\k -> (k,) <$> lookupEnv k) trackedEnvKeys
   let wsInitialEnv = Map.fromList initialPairs
   cgActive <- newTVarIO 0
@@ -295,7 +292,6 @@ newWorkerState mbTopDir = do
       { wsBaseEnv
       , wsUnitLock
       , wsUnitCache
-      , wsInterp
       , wsInitialEnv
       , wsScanner
       , wsGuardedEnv
@@ -460,7 +456,10 @@ ensureCachedUnit ws logger cwd envPairs dflags0 = do
                   packageEnv dflags1 == Just "-"
                     || lookup "GHC_ENVIRONMENT" envPairs == Just "-"
             when noPkgEnv do
-              atomically (modifyTVar' ws.wsUnitCache (Map.insert key entry))
+              atomically $ modifyTVar' ws.wsUnitCache \m ->
+                if Map.size m >= 32
+                  then Map.singleton key entry
+                  else Map.insert key entry m
             pure (dbCache1, (us, hu, dflags1))
 
 showVerboseBanner :: Handle -> DynFlags -> IO ()
@@ -852,7 +851,6 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         reqHpt <- emptyHomePackageTable
         reqFc <- initFinderCache
         reqEps <- initExternalUnitCache
-        mbCachedInterp <- atomically (readTVar ws.wsInterp)
         dbCacheSnap <- readMVar ws.wsUnitLock
 
         let uid = homeUnitId_ dflags4
@@ -865,22 +863,20 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
                   { hsc_targets = []
                   , hsc_FC = reqFc
                   , hsc_type_env_vars = emptyKnotVars
-                  , hsc_interp = mbCachedInterp
+                  , hsc_interp = Nothing
                   , hsc_unit_env = unitEnv
                   , hsc_logger = logger2
                   , hsc_tmpfs = tmpfs
                   }
 
-        envWithInterp <- case (guarded, mbCachedInterp) of
-          (Just CheckCompile, _) -> pure (seedEnv {hsc_interp = Nothing})
-          (_, Just _) -> pure seedEnv
-          (_, Nothing) -> do
+        -- Keep internal interpreter state local to each request so loaded
+        -- home-module linkables and BCOs are reclaimed after compilation.
+        envWithInterp <- case guarded of
+          Just CheckCompile -> pure seedEnv
+          _ -> do
             sessRef <- newIORef seedEnv
             unGhc (setTopSessionDynFlags dflags4) (Session sessRef)
-            env' <- readIORef sessRef
-            when (isJust (hsc_interp env')) do
-              atomically $ modifyTVar' ws.wsInterp (<|> hsc_interp env')
-            pure env'
+            readIORef sessRef
 
         let reqHscEnv0 = case guarded of
               Just mode -> ws.wsGuardedEnv mode cwd envPairs envWithInterp
@@ -928,9 +924,6 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
           hPutStrLn errH ("ghc-worker-daemon: " ++ displayException ex)
           pure 1
   where
-    (<|>) Nothing y = y
-    (<|>) x _ = x
-
     catchAny :: IO a -> (SomeException -> IO a) -> IO a
     catchAny ma handler =
       try ma >>= \case

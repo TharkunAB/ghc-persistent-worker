@@ -222,7 +222,7 @@ fi
   "${DAEMON_FLAGS[@]}" \
   -threaded \
   -rtsopts \
-  "-with-rtsopts=-N -A64m -I2" \
+  "-with-rtsopts=-N2 -A16m -F1.2 -I0.5 -M1500M" \
   "${COMMON_GHC_FLAGS[@]}" \
   -package base \
   -package bytestring \

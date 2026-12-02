@@ -11,7 +11,14 @@ import Text.Read (readMaybe)
 
 parseArgs :: [String] -> Either String DaemonConfig
 parseArgs =
-  go (DaemonConfig {dcSocketPath = "", dcTopDir = Nothing, dcIdleTimeout = 900})
+  go
+    DaemonConfig
+      { dcSocketPath = ""
+      , dcTopDir = Nothing
+      , dcIdleTimeout = 120
+      , dcMaxRequests = 150
+      , dcMaxRssMb = 1024
+      }
   where
     go cfg = \case
       []
@@ -25,6 +32,14 @@ parseArgs =
         case readMaybe @Int s of
           Just sec | sec > 0 -> go cfg {dcIdleTimeout = fromIntegral sec} rest
           _ -> Left ("invalid --idle-timeout value: " ++ s)
+      "--max-requests" : s : rest ->
+        case readMaybe @Int s of
+          Just n | n >= 0 -> go cfg {dcMaxRequests = n} rest
+          _ -> Left ("invalid --max-requests value: " ++ s)
+      "--max-rss-mb" : s : rest ->
+        case readMaybe @Int s of
+          Just mb | mb >= 0 -> go cfg {dcMaxRssMb = mb} rest
+          _ -> Left ("invalid --max-rss-mb value: " ++ s)
       flag : _ ->
         Left ("unknown argument: " ++ flag)
 

@@ -39,7 +39,7 @@ import Control.Exception (
 import Control.Monad (filterM, when)
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
-import Data.Char (isAlphaNum, isSpace, isUpper)
+import Data.Char (isAlphaNum, isDigit, isSpace, isUpper)
 import Data.List (dropWhileEnd, isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -320,7 +320,7 @@ runShim = do
       (packageDbs ++ watchedDbs)
   -- A scan daemon inherits its request environment. Keep its package lookup,
   -- preprocessor and working directory separate from concurrent -c jobs.
-  let Fingerprint laneHash _ = fingerprintString cwd
+  let Fingerprint laneHash _ = fingerprintString (show (cwd, daemonArgs))
       sockKey
         | isScan =
             show
@@ -340,26 +340,15 @@ runShim = do
               )
       sockPath = sockDir </> (sockKey ++ ".sock")
 
-  idleTimeout <- lookupNonEmptyEnv "GHC_WORKER_IDLE_TIMEOUT" "900"
+  idleTimeout <- lookupNonEmptyEnv "GHC_WORKER_IDLE_TIMEOUT" "120"
+  maxRequests <- lookupNonEmptyEnv "GHC_WORKER_MAX_REQUESTS" "150"
+  maxRssMb <- lookupNonEmptyEnv "GHC_WORKER_MAX_RSS_MB" "1024"
+  mbMaxHeap <- lookupEnv "GHC_WORKER_MAX_HEAP"
+  let maxHeapRts = case mbMaxHeap of
+        Just v | not (null v) -> ["+RTS", "-M" ++ v, "-RTS"]
+        _ -> []
+      spawnRtsArgs = daemonRtsArgs ++ maxHeapRts
   isStrict <- (== Just "1") <$> lookupEnv "GHC_WORKER_STRICT"
-
-  mbSock0 <- connectUnixMaybe sockPath
-  mbSock <- case mbSock0 of
-    Just s -> pure (Just s)
-    Nothing -> do
-      effectiveTopDir <- case mbConfiguredTopDir of
-        Just td -> pure (Just td)
-        Nothing -> queryLibDirFromGhc realGhc
-      connectOrSpawnDaemon sockDir sockPath daemonCanon effectiveTopDir idleTimeout daemonRtsArgs
-
-  sock <- case mbSock of
-    Just s -> pure s
-    Nothing
-      | isStrict -> do
-          hPutStrLn stderr ("ghc-shim: failed to connect/spawn daemon at " ++ sockPath)
-          exitWith (ExitFailure 2)
-      | otherwise ->
-          execRealGhc realGhc rawArgs
 
   let requestEnv
         | isScan = filter (isRelevantEnvKey . fst) fullEnv
@@ -370,13 +359,56 @@ runShim = do
           , reqArgs = daemonArgs
           , reqEnv = requestEnv
           }
+      spawnAndConnect = do
+        effectiveTopDir <- case mbConfiguredTopDir of
+          Just td -> pure (Just td)
+          Nothing -> queryLibDirFromGhc realGhc
+        connectOrSpawnDaemon
+          sockDir
+          sockPath
+          daemonCanon
+          effectiveTopDir
+          idleTimeout
+          maxRequests
+          maxRssMb
+          spawnRtsArgs
+      sendOnSock s =
+        ( try @SomeException do
+            sendRequest s req
+            recvResponse s
+        )
+          `finallyClose` s
 
-  eResp <-
-    ( try @SomeException do
-        sendRequest sock req
-        recvResponse sock
-    )
-      `finallyClose` sock
+  mbSock0 <- connectUnixMaybe sockPath
+  eResp <- case mbSock0 of
+    Just s0 -> do
+      r0 <- sendOnSock s0
+      case r0 of
+        Left ex
+          | Just (SomeAsyncException _) <- fromException ex -> throwIO ex
+          -- Retry once if an existing daemon exited cleanly during recycling
+          -- right as we connected.
+          | otherwise -> do
+              mbSock1 <- spawnAndConnect
+              case mbSock1 of
+                Just s1 -> sendOnSock s1
+                Nothing
+                  | isStrict -> do
+                      hPutStrLn stderr ("ghc-shim: failed to connect/spawn daemon at " ++ sockPath)
+                      exitWith (ExitFailure 2)
+                  | otherwise ->
+                      execRealGhc realGhc rawArgs
+        Right resp -> pure (Right resp)
+    Nothing -> do
+      mbSock1 <- spawnAndConnect
+      case mbSock1 of
+        Just s1 -> sendOnSock s1
+        Nothing
+          | isStrict -> do
+              hPutStrLn stderr ("ghc-shim: failed to connect/spawn daemon at " ++ sockPath)
+              exitWith (ExitFailure 2)
+          | otherwise ->
+              execRealGhc realGhc rawArgs
 
   case eResp of
     Left ex
@@ -585,6 +617,7 @@ classifyGhcArgs =
               }
         | mode == MakeCompile
         , "-v0" `elem` revDaemon
+        , not (any isParallelMakeFlag revDaemon)
         , not (any unsupportedCompiledPackageFlag revDaemon)
         , not (null inputs)
         , all isMakeTarget inputs ->
@@ -821,6 +854,13 @@ isHaskellSource path =
     || ".hs-boot" `isSuffixOf` path
     || ".lhs-boot" `isSuffixOf` path
 
+-- | Detect '-j' or '-jN' (for N /= 1) so parallel multi-module builds keep
+-- stock GHC's full multi-capability parallelism instead of one worker daemon.
+isParallelMakeFlag :: String -> Bool
+isParallelMakeFlag "-j" = True
+isParallelMakeFlag ('-' : 'j' : n) = not (null n) && n /= "1" && all isDigit n
+isParallelMakeFlag _ = False
+
 -- | Accept Haskell files, file stems, and module names in make mode.
 isMakeTarget :: String -> Bool
 isMakeTarget arg = ".hs" `isSuffixOf` arg || null (takeExtension arg) || moduleName arg
@@ -998,6 +1038,9 @@ scanEnvironmentKey key =
                 , "GHC_WORKER_TRACE_DEPS"
                 , "GHC_WORKER_STRICT"
                 , "GHC_WORKER_IDLE_TIMEOUT"
+                , "GHC_WORKER_MAX_REQUESTS"
+                , "GHC_WORKER_MAX_RSS_MB"
+                , "GHC_WORKER_MAX_HEAP"
                 , "GHC_WORKER_DEPS_ONLY"
                 , "GHC_WORKER_CHECK_ONLY"
                 , "GHC_WORKER_RESIDENT_COMPILE"
@@ -1154,9 +1197,11 @@ connectOrSpawnDaemon ::
   FilePath ->
   Maybe FilePath ->
   String ->
+  String ->
+  String ->
   [String] ->
   IO (Maybe SocketFd)
-connectOrSpawnDaemon sockDir sockPath daemonBin mbTopDir idleTimeout daemonRtsArgs = do
+connectOrSpawnDaemon sockDir sockPath daemonBin mbTopDir idleTimeout maxRequests maxRssMb daemonRtsArgs = do
   _ <- tryIOError do
     createDirectoryIfMissing True sockDir
     setFileMode sockDir 0o700
@@ -1176,7 +1221,7 @@ connectOrSpawnDaemon sockDir sockPath daemonBin mbTopDir idleTimeout daemonRtsAr
     daemonArgs =
       ["--socket", sockPath]
         ++ maybe [] (\td -> ["--topdir", td]) mbTopDir
-        ++ ["--idle-timeout", idleTimeout]
+        ++ ["--idle-timeout", idleTimeout, "--max-requests", maxRequests, "--max-rss-mb", maxRssMb]
         ++ daemonRtsArgs
 
     spawnDetachedDaemon logPath = do
