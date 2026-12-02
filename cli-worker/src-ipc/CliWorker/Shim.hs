@@ -329,7 +329,9 @@ runShim = do
               )
         | isMake, Just slots <- makeSlots =
             -- Different test directories can compile at once in different daemons.
-            let lane = laneHash `rem` fromIntegral slots
+            -- Keep custom package-db builds on a single lane so short-lived
+            -- temporary databases do not fan out across all slots.
+            let lane = if null packageDbs then laneHash `rem` fromIntegral slots else 0
                 inherited = sort (filter (compileInheritedEnvKey . fst) fullEnv)
              in show (fingerprintString (show (baseKey, "make", lane, inherited, daemonRtsArgs)))
         | otherwise =
@@ -1027,13 +1029,18 @@ sepFlags =
 scanEnvironmentKey :: String -> Bool
 scanEnvironmentKey key =
   not ("PUEUE_" `isPrefixOf` key)
+    && not ("CAPPED_" `isPrefixOf` key)
     && key
       `notElem` [ "_"
-                , "SHLVL"
+                , "PWD"
                 , "OLDPWD"
+                , "SHLVL"
+                , "MAKELEVEL"
+                , "MAKEFLAGS"
+                , "MFLAGS"
+                , "GNUMAKEFLAGS"
                 , "INVOCATION_ID"
                 , "SYSTEMD_EXEC_PID"
-                , "CAPPED_UNIT"
                 , "HEAVY_PEAKS"
                 , "GHC_WORKER_TRACE_DEPS"
                 , "GHC_WORKER_STRICT"

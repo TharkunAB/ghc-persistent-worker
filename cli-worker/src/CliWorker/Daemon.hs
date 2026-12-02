@@ -4,7 +4,7 @@ module CliWorker.Daemon (
   runDaemon,
 ) where
 
-import CliWorker.Compiler (WorkerState, compileSingleModule, newWorkerState)
+import CliWorker.Compiler (WorkerState, compileSingleModule, newWorkerState, workerNeedsRecycle)
 import CliWorker.Socket (
   CompileResponse (..),
   SocketFd,
@@ -19,6 +19,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (
   TVar,
   atomically,
+  check,
   modifyTVar',
   newTVarIO,
   readTVar,
@@ -59,6 +60,7 @@ runDaemon DaemonConfig {dcSocketPath, dcTopDir, dcIdleTimeout, dcMaxRequests, dc
   activeClients <- newTVarIO (0 :: Int)
   completedReqs <- newTVarIO (0 :: Int)
   gcPending <- newTVarIO False
+  listenerClosed <- newTVarIO False
   now0 <- getCurrentTime
   lastActivity <- newTVarIO now0
   stopSignal <- newEmptyMVar
@@ -78,6 +80,7 @@ runDaemon DaemonConfig {dcSocketPath, dcTopDir, dcIdleTimeout, dcMaxRequests, dc
         ( acceptLoop
             ws
             listenSock
+            listenerClosed
             activeClients
             completedReqs
             gcPending
@@ -88,6 +91,8 @@ runDaemon DaemonConfig {dcSocketPath, dcTopDir, dcIdleTimeout, dcMaxRequests, dc
         )
 
     takeMVar stopSignal
+
+  atomically (writeTVar listenerClosed True)
 
   -- Wait for any in-flight request to finish sending its response before exiting.
   atomically do
@@ -137,6 +142,7 @@ readCurrentRssMb = do
 acceptLoop ::
   WorkerState ->
   SocketFd ->
+  TVar Bool ->
   TVar Int ->
   TVar Int ->
   TVar Bool ->
@@ -145,7 +151,7 @@ acceptLoop ::
   Int ->
   IO () ->
   IO ()
-acceptLoop ws listenSock activeVar completedVar gcPendingVar lastVar maxReqs maxRssMb triggerStop =
+acceptLoop ws listenSock listenerClosedVar activeVar completedVar gcPendingVar lastVar maxReqs maxRssMb triggerStop =
   forever do
     eClient <- try @SomeException (acceptClient listenSock)
     case eClient of
@@ -156,7 +162,7 @@ acceptLoop ws listenSock activeVar completedVar gcPendingVar lastVar maxReqs max
         mask_ do
           atomically (modifyTVar' activeVar (+ 1))
           _ <- forkIOWithUnmask \unmask ->
-            ( unmask (serveClient ws clientSock lastVar)
+            ( unmask (serveClient ws listenerClosedVar clientSock lastVar triggerStop)
                 `finally` do
                   closeSocketFd clientSock
                   now <- getCurrentTime
@@ -169,7 +175,8 @@ acceptLoop ws listenSock activeVar completedVar gcPendingVar lastVar maxReqs max
                     writeTVar activeVar active
                     pure (active, completed)
                   when (active' == 0) do
-                    let reqLimitHit = maxReqs > 0 && completed' >= maxReqs
+                    tainted <- workerNeedsRecycle ws
+                    let reqLimitHit = tainted || (maxReqs > 0 && completed' >= maxReqs)
                     if reqLimitHit
                       then triggerStop
                       else do
@@ -188,8 +195,8 @@ acceptLoop ws listenSock activeVar completedVar gcPendingVar lastVar maxReqs max
             )
           pure ()
 
-serveClient :: WorkerState -> SocketFd -> TVar UTCTime -> IO ()
-serveClient ws clientSock lastVar = do
+serveClient :: WorkerState -> TVar Bool -> SocketFd -> TVar UTCTime -> IO () -> IO ()
+serveClient ws listenerClosedVar clientSock lastVar triggerStop = do
   now0 <- getCurrentTime
   atomically (writeTVar lastVar now0)
   eReq <- try @SomeException (recvRequest clientSock)
@@ -199,6 +206,13 @@ serveClient ws clientSock lastVar = do
       | otherwise -> pure ()
     Right req -> do
       eResp <- try @SomeException (compileSingleModule ws req)
+      -- If this request loaded process-global dynamic objects, wait until the
+      -- listener socket is closed and unlinked before replying so the next
+      -- sequential client spawns a clean daemon instead of racing into this one.
+      tainted <- workerNeedsRecycle ws
+      when tainted do
+        triggerStop
+        atomically (readTVar listenerClosedVar >>= check)
       case eResp of
         Right resp -> void $ try @SomeException (sendResponse clientSock resp)
         Left ex

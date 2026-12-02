@@ -476,13 +476,21 @@ exactEnvKeys =
     , "NO_COLOR"
     ]
 
--- | Queue metadata changes between jobs without changing the daemon identity.
+-- | Per-request shell, make, and queue variables change between invocations
+-- without changing the daemon identity.
 isCompileEnvKey :: String -> Bool
 isCompileEnvKey key =
   isRelevantEnvKey key
+    || "PUEUE_" `isPrefixOf` key
+    || "CAPPED_" `isPrefixOf` key
     || key
-      `elem` [ "PUEUE_TASK_ID"
-             , "CAPPED_UNIT"
+      `elem` [ "PWD"
+             , "OLDPWD"
+             , "_"
+             , "MAKELEVEL"
+             , "MAKEFLAGS"
+             , "MFLAGS"
+             , "GNUMAKEFLAGS"
              , "INVOCATION_ID"
              , "SYSTEMD_EXEC_PID"
              , "HEAVY_PEAKS"

@@ -5,6 +5,7 @@
 module CliWorker.Compiler (
   WorkerState,
   newWorkerState,
+  workerNeedsRecycle,
   compileSingleModule,
   checkFlags,
 ) where
@@ -35,6 +36,7 @@ import Control.Concurrent.STM (
   modifyTVar',
   newTVarIO,
   readTVar,
+  readTVarIO,
   retry,
   writeTVar,
  )
@@ -47,8 +49,8 @@ import Control.Exception (
   throwIO,
   try,
  )
-import Control.Monad (forM_, unless, when)
-import Data.IORef (newIORef, readIORef)
+import Control.Monad (forM_, unless, void, when)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Int (Int32)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -107,7 +109,10 @@ import GHC.Utils.Misc (looksLikeModuleName)
 import System.Directory (doesDirectoryExist, doesFileExist)
 import System.FilePath (takeDirectory, (<.>))
 #endif
+import GHC.Linker.Loader (unload)
+import GHC.Linker.Types (Loader (loader_state), LoaderState (objs_loaded, temp_sos))
 import GHC.Platform.Constants (PlatformConstants)
+import GHC.Runtime.Interpreter.Types (Interp (interpLoader), interpreterDynamic)
 import GHC.Settings.Config (cBooterVersion, cProjectVersion, cStage)
 import GHC.Types.Error (MessageClass (MCOutput))
 import GHC.Types.SourceError (SourceError (..), SourceErrorContext (..))
@@ -118,6 +123,7 @@ import GHC.Unit.Finder (initFinderCache)
 import GHC.Unit.Home (HomeUnit)
 import GHC.Unit.Home.Graph qualified as HUG
 import GHC.Unit.Home.PackageTable (emptyHomePackageTable)
+import GHC.Unit.Module.Env (isEmptyModuleEnv)
 import GHC.Unit.State (UnitState)
 import GHC.Unit.Types (UnitId)
 import GHC.Utils.Logger (
@@ -240,7 +246,13 @@ data WorkerState = WorkerState
   , wsScanner :: !DependencyScanner
   , wsGuardedEnv :: !GuardedEnv
   , wsGate :: !CohortGate
+  , wsTainted :: !(TVar Bool)
   }
+
+-- | Return whether the daemon loaded process-global dynamic objects that
+-- cannot be unloaded and therefore requires a graceful recycle.
+workerNeedsRecycle :: WorkerState -> IO Bool
+workerNeedsRecycle ws = readTVarIO ws.wsTainted
 
 trackedEnvKeys :: [String]
 trackedEnvKeys =
@@ -286,6 +298,7 @@ newWorkerState mbTopDir = do
   cgCurrentCtx <- newTVarIO Nothing
   cgExclusive <- newTVarIO False
   cgSwitchLock <- newMVar ()
+  wsTainted <- newTVarIO False
   let wsGate = CohortGate {cgActive, cgWaiting, cgCurrentCtx, cgExclusive, cgSwitchLock}
   pure
     WorkerState
@@ -296,6 +309,7 @@ newWorkerState mbTopDir = do
       , wsScanner
       , wsGuardedEnv
       , wsGate
+      , wsTainted
       }
 
 applyProcessContext :: Map String (Maybe String) -> Bool -> ProcessContext -> IO ()
@@ -812,7 +826,23 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         | otherwise = [if a == "-c" then "-no-link" else a | a <- argv]
       locatedArgs = map (mkGeneralLocated "on the commandline") dynArgv
 
-  let cleanup dflags logger =
+  reqEnvRef <- newIORef (Nothing :: Maybe HscEnv)
+  let cleanup dflags logger = do
+        mbEnv <- readIORef reqEnvRef
+        forM_ mbEnv \env ->
+          forM_ (hsc_interp env) \interp -> do
+            mbPls <- readMVar (loader_state (interpLoader interp))
+            forM_ mbPls \pls ->
+              if interpreterDynamic interp
+                then
+                  -- Dynamic objects are opened with RTLD_GLOBAL and GHC's
+                  -- unload skips them; mark the daemon to recycle so a later
+                  -- compile does not observe stale symbols.
+                  when (not (null (temp_sos pls))) $
+                    atomically (writeTVar ws.wsTainted True)
+                else
+                  when (not (isEmptyModuleEnv (objs_loaded pls))) $
+                    void (try @SomeException (unload interp env))
         unless (gopt Opt_KeepTmpFiles dflags) do
           cleanTempFiles logger tmpfs
           cleanTempDirs logger tmpfs
@@ -881,6 +911,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         let reqHscEnv0 = case guarded of
               Just mode -> ws.wsGuardedEnv mode cwd envPairs envWithInterp
               Nothing -> envWithInterp
+        writeIORef reqEnvRef (Just reqHscEnv0)
 
         if makeMode
           then runMake reqHscEnv0 (map fst srcs)
