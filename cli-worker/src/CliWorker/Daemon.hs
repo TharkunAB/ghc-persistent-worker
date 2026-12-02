@@ -15,7 +15,7 @@ import CliWorker.Socket (
   withUnixListener,
  )
 import Control.Concurrent (forkIOWithUnmask, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (newEmptyMVar, readMVar, tryPutMVar)
 import Control.Concurrent.STM (
   TVar,
   atomically,
@@ -65,7 +65,7 @@ runDaemon DaemonConfig {dcSocketPath, dcTopDir, dcIdleTimeout, dcMaxRequests, dc
   lastActivity <- newTVarIO now0
   stopSignal <- newEmptyMVar
 
-  let requestShutdown = void $ try @SomeException (putMVar stopSignal ())
+  let requestShutdown = void (tryPutMVar stopSignal ())
   _ <- installHandler sigTERM (Catch requestShutdown) Nothing
   _ <- installHandler sigINT (Catch requestShutdown) Nothing
 
@@ -90,7 +90,7 @@ runDaemon DaemonConfig {dcSocketPath, dcTopDir, dcIdleTimeout, dcMaxRequests, dc
             requestShutdown
         )
 
-    takeMVar stopSignal
+    readMVar stopSignal
 
   atomically (writeTVar listenerClosed True)
 
