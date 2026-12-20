@@ -218,11 +218,19 @@ The daemon has then already accepted other requests. Two rules protect them:
   GHC writes an output, so the request can still return 'retryWithRealGhc'. A
   request that evaluates nothing does not use the loader and never waits.
 
+The loader state is not a complete record. If a load opens the library and
+then fails, GHC restores the old state and the library stays open. In --make
+mode such a request ends with an exit code and not with an exception. A request
+that used the loader thus looks for a removed library after it deleted its
+temporary files and before it releases the lock. Only Linux gives this
+information. If it is not available, or if the temporary files are kept, the
+request always sets 'wsTainted'.
+
 A package library has the same problem when a build replaces the file and does
 not register the package again. The daemon keeps its socket, and the RTS
 returns the old library for the path. Before a request starts, the daemon thus
-also looks for an open library whose file was removed or replaced. Only Linux
-gives this information.
+also looks for an open library whose file was removed or replaced. This check
+works only on Linux.
 
 The make driver prints an unknown exception as an error of the module. A
 --make request runs alone, so it never finds the process tainted here.
@@ -591,7 +599,7 @@ compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
   withCohortGate ws ctx isScan wantExcl do
     -- See Note [Code that stays in the process].
     replaced <- mapsReplacedLibrary
-    when replaced (atomically (writeTVar ws.wsTainted True))
+    when (replaced == Just True) (atomically (writeTVar ws.wsTainted True))
     tainted <- readTVarIO ws.wsTainted
     let capture action
           | tainted = pure (retryWithRealGhc, mempty, mempty)
@@ -906,6 +914,12 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         unless (gopt Opt_KeepTmpFiles dflags) do
           cleanTempFiles logger tmpfs
           cleanTempDirs logger tmpfs
+        -- A failed load can leave a library open that the loader state lost.
+        forM_ mbEnv \env ->
+          when (any interpreterDynamic (hsc_interp env)) do
+            removed <- mapsReplacedLibrary
+            when (gopt Opt_KeepTmpFiles dflags || removed /= Just False) $
+              atomically (writeTVar ws.wsTainted True)
       releaseInterpreter = do
         held <- isJust <$> readIORef reqEnvRef
         when held (putMVar ws.wsInterpLock ())

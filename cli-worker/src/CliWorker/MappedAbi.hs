@@ -41,16 +41,17 @@ mappedAbiFingerprint = pure Nothing
 #endif
 
 -- | Check whether a library that this process opened is no longer at its path.
--- Linux marks the mapping of a file that was removed or replaced.
-mapsReplacedLibrary :: IO Bool
+-- Linux marks the mapping of a file that was removed or replaced. The result
+-- is 'Nothing' when the system does not give this information.
+mapsReplacedLibrary :: IO (Maybe Bool)
 #if defined(linux_HOST_OS)
 mapsReplacedLibrary = do
   result <- tryIOError (BS.readFile "/proc/self/maps")
-  pure (either (const False) (any replaced . BS.lines) result)
+  pure (either (const Nothing) (Just . any replaced . BS.lines) result)
   where
     replaced line = BS.isInfixOf (BS.pack ".so") line && BS.isSuffixOf (BS.pack " (deleted)") line
 #else
-mapsReplacedLibrary = pure False
+mapsReplacedLibrary = pure Nothing
 #endif
 
 #if defined(linux_HOST_OS)
