@@ -29,7 +29,7 @@ import CliWorker.Socket (
   retryWithRealGhc,
   withCaptureHandles,
  )
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.STM (
   TVar,
   atomically,
@@ -46,11 +46,12 @@ import Control.Exception (
   SomeException,
   bracket_,
   finally,
+  mask_,
   throwIO,
   try,
  )
 import Control.Monad (forM_, unless, void, when)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int32)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -158,6 +159,7 @@ import System.Environment (getEnvironment, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeExtension)
 import System.IO (Handle, hFlush, hPutStr, hPutStrLn)
+import System.IO.Unsafe (unsafeInterleaveIO)
 import System.Posix.Env qualified as PosixEnv
 
 {- Note [One-shot interface state]
@@ -190,6 +192,33 @@ thread-safe if another OS thread calls 'getenv' concurrently.
   keys at each context switch and remove any absent keys, including keys
   inherited when the daemon started. Scan requests retain the previous
   context handling.
+-}
+
+{- Note [Code that stays in the process]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When a type or a splice evaluates compiled code of the home unit, GHC links
+the objects into a temporary library and opens it. GHC cannot close a dynamic
+library. A request starts with a new loader state and a new TmpFs, so its
+temporary library can get the path of an earlier one. The RTS finds a library
+by its path and returns the old one. The type then evaluates the old body, and
+GHC can accept a false proof.
+
+A request that opened such a library sets 'wsTainted', and the daemon stops.
+The daemon has then already accepted other requests. Two rules protect them:
+- A request reads 'wsTainted' after it enters the gate. In a tainted process
+  it compiles nothing and returns 'retryWithRealGhc'. The shim then runs the
+  ordinary compiler. This holds for all modes. A -M scan has its own daemon
+  and loads no code, but one rule for all requests is simpler.
+- The -c requests of one cohort run at the same time, so the first rule is too
+  early for them. GHC does not tell which modules evaluate code. A request
+  thus takes 'wsInterpLock' when it first uses its loader, and keeps it until
+  the end. It then reads 'wsTainted' again. The loader state of a new request
+  is a lazy value that does this. The first use is in the typechecker, before
+  GHC writes an output, so the request can still return 'retryWithRealGhc'. A
+  request that evaluates nothing does not use the loader and never waits.
+
+The make driver prints an unknown exception as an error of the module. A
+--make request runs alone, so it never finds the process tainted here.
 -}
 
 {- Note [Monotonic Uniques and Persistent NameCache]
@@ -247,6 +276,8 @@ data WorkerState = WorkerState
   , wsGuardedEnv :: !GuardedEnv
   , wsGate :: !CohortGate
   , wsTainted :: !(TVar Bool)
+  , wsInterpLock :: !(MVar ())
+  -- ^ The request that uses the interpreter holds this lock.
   }
 
 -- | Return whether the daemon loaded process-global dynamic objects that
@@ -299,6 +330,7 @@ newWorkerState mbTopDir = do
   cgExclusive <- newTVarIO False
   cgSwitchLock <- newMVar ()
   wsTainted <- newTVarIO False
+  wsInterpLock <- newMVar ()
   let wsGate = CohortGate {cgActive, cgWaiting, cgCurrentCtx, cgExclusive, cgSwitchLock}
   pure
     WorkerState
@@ -310,6 +342,7 @@ newWorkerState mbTopDir = do
       , wsGuardedEnv
       , wsGate
       , wsTainted
+      , wsInterpLock
       }
 
 applyProcessContext :: Map String (Maybe String) -> Bool -> ProcessContext -> IO ()
@@ -549,7 +582,12 @@ compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
       isScan = take 1 reqArgs == ["-M"]
       wantExcl = isScan || take 1 reqArgs == ["--make"] || needsExclusiveGate reqArgs
   withCohortGate ws ctx isScan wantExcl do
-    (exitCode, respStdout, respStderr) <- withCaptureHandles \outH errH -> do
+    -- See Note [Code that stays in the process].
+    tainted <- readTVarIO ws.wsTainted
+    let capture action
+          | tainted = pure (retryWithRealGhc, mempty, mempty)
+          | otherwise = withCaptureHandles action
+    (exitCode, respStdout, respStderr) <- capture \outH errH -> do
       rawLogger <- initLogger
       -- See Note [Per-Request Logger Without makeThreadSafe].
       let logger0 = pushLogHook (const (defaultLogActionWithHandles outH errH)) rawLogger
@@ -793,6 +831,21 @@ runMake env paths = do
 runMake _ _ = throwIO CheckRetry
 #endif
 
+-- | Take the interpreter lock when the request first uses its loader. The
+-- request holds the lock when @reqEnvRef@ has a value.
+-- See Note [Code that stays in the process].
+lockInterpreterOnUse :: WorkerState -> IORef (Maybe HscEnv) -> HscEnv -> IO ()
+lockInterpreterOnUse ws reqEnvRef env =
+  forM_ (hsc_interp env) \interp ->
+    modifyMVar_ (loader_state (interpLoader interp)) \initial -> unsafeInterleaveIO $ mask_ do
+      takeMVar ws.wsInterpLock
+      tainted <- readTVarIO ws.wsTainted
+      when tainted do
+        putMVar ws.wsInterpLock ()
+        throwIO CheckRetry
+      writeIORef reqEnvRef (Just env)
+      pure initial
+
 runCompile ::
   WorkerState ->
   FilePath ->
@@ -835,9 +888,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
             forM_ mbPls \pls ->
               if interpreterDynamic interp
                 then
-                  -- Dynamic objects are opened with RTLD_GLOBAL and GHC's
-                  -- unload skips them; mark the daemon to recycle so a later
-                  -- compile does not observe stale symbols.
+                  -- See Note [Code that stays in the process].
                   when (not (null (temp_sos pls))) $
                     atomically (writeTVar ws.wsTainted True)
                 else
@@ -846,6 +897,9 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         unless (gopt Opt_KeepTmpFiles dflags) do
           cleanTempFiles logger tmpfs
           cleanTempDirs logger tmpfs
+      releaseInterpreter = do
+        held <- isJust <$> readIORef reqEnvRef
+        when held (putMVar ws.wsInterpLock ())
 
   res <- try @SomeException do
     (dflags1, fileishArgs, dynFlagWarns) <-
@@ -911,7 +965,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
         let reqHscEnv0 = case guarded of
               Just mode -> ws.wsGuardedEnv mode cwd envPairs envWithInterp
               Nothing -> envWithInterp
-        writeIORef reqEnvRef (Just reqHscEnv0)
+        lockInterpreterOnUse ws reqEnvRef reqHscEnv0
 
         if makeMode
           then runMake reqHscEnv0 (map fst srcs)
@@ -920,7 +974,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
             dumpFinalFastStringStats (hsc_logger reqHscEnv0)
             pure 0
       )
-      `finally` cleanup dflags1 logger2
+      `finally` (cleanup dflags1 logger2 `finally` releaseInterpreter)
 
   hFlush outH
   hFlush errH
@@ -933,7 +987,7 @@ runCompile ws cwd envPairs argv outH errH logger0 tmpfs = do
       -- The shim discards the probe's captured diagnostics before the stock
       -- driver retries. On success it returns the diagnostics unchanged.
       | checkOnly -> pure retryWithRealGhc
-      | resident || makeMode, Just CheckRetry <- fromException ex -> pure retryWithRealGhc
+      | Just CheckRetry <- fromException ex -> pure retryWithRealGhc
       | Just ExitSuccess <- fromException ex ->
           pure 0
       | Just (ExitFailure code) <- fromException ex ->

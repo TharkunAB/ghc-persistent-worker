@@ -428,7 +428,7 @@ runShim = do
             unlessBSNull respStderr (BS.hPut stderr)
           execRealGhc realGhc rawArgs
     Right CompileResponse {respExitCode}
-      | (checkOnly || resident || isMake) && not isScan && respExitCode == retryWithRealGhc ->
+      | respExitCode == retryWithRealGhc ->
           execRealGhc realGhc rawArgs
     Right CompileResponse {respExitCode, respStdout, respStderr} -> do
       unlessBSNull respStdout \bs -> BS.hPut stdout bs >> hFlush stdout
