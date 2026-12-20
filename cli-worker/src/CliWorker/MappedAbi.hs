@@ -1,7 +1,7 @@
 {-# LANGUAGE CPP #-}
 
 -- | Identify the executable code available to a fresh daemon.
-module CliWorker.MappedAbi (mappedAbiFingerprint) where
+module CliWorker.MappedAbi (mappedAbiFingerprint, mapsReplacedLibrary) where
 
 import GHC.Utils.Fingerprint (Fingerprint)
 
@@ -38,6 +38,19 @@ mappedAbiFingerprint = do
   pure (either (const Nothing) id result)
 #else
 mappedAbiFingerprint = pure Nothing
+#endif
+
+-- | Check whether a library that this process opened is no longer at its path.
+-- Linux marks the mapping of a file that was removed or replaced.
+mapsReplacedLibrary :: IO Bool
+#if defined(linux_HOST_OS)
+mapsReplacedLibrary = do
+  result <- tryIOError (BS.readFile "/proc/self/maps")
+  pure (either (const False) (any replaced . BS.lines) result)
+  where
+    replaced line = BS.isInfixOf (BS.pack ".so") line && BS.isSuffixOf (BS.pack " (deleted)") line
+#else
+mapsReplacedLibrary = pure False
 #endif
 
 #if defined(linux_HOST_OS)

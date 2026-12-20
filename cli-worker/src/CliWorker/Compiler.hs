@@ -18,6 +18,7 @@ import CliWorker.Compat (
   mkRequestUnitEnv,
  )
 import CliWorker.DependencyScan (DependencyScanner, newDependencyScanner, scanDependencies)
+import CliWorker.MappedAbi (mapsReplacedLibrary)
 #ifdef GHC_WORKER_IFACE_CACHE
 import CliWorker.InterfaceCache (newInterfaceCache, reuseInterface)
 import GHC.Driver.Hooks (readIfaceHook)
@@ -216,6 +217,12 @@ The daemon has then already accepted other requests. Two rules protect them:
   is a lazy value that does this. The first use is in the typechecker, before
   GHC writes an output, so the request can still return 'retryWithRealGhc'. A
   request that evaluates nothing does not use the loader and never waits.
+
+A package library has the same problem when a build replaces the file and does
+not register the package again. The daemon keeps its socket, and the RTS
+returns the old library for the path. Before a request starts, the daemon thus
+also looks for an open library whose file was removed or replaced. Only Linux
+gives this information.
 
 The make driver prints an unknown exception as an error of the module. A
 --make request runs alone, so it never finds the process tainted here.
@@ -583,6 +590,8 @@ compileSingleModule ws CompileRequest {reqCwd, reqArgs, reqEnv} = do
       wantExcl = isScan || take 1 reqArgs == ["--make"] || needsExclusiveGate reqArgs
   withCohortGate ws ctx isScan wantExcl do
     -- See Note [Code that stays in the process].
+    replaced <- mapsReplacedLibrary
+    when replaced (atomically (writeTVar ws.wsTainted True))
     tainted <- readTVarIO ws.wsTainted
     let capture action
           | tainted = pure (retryWithRealGhc, mempty, mempty)
